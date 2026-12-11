@@ -1,0 +1,47 @@
+[package]
+name = "lyrics-embedder-4"
+version = "0.1.0"
+description = "Windows desktop studio for searching, editing, and embedding multi-layer synced and word-by-word LRC lyrics"
+authors = ["Lyrics Embedder 4"]
+edition = "2021"
+
+[lib]
+name = "lyrics_embedder_4_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "json"] }
+lofty = "0.22"
+flate2 = "1"
+aes = "0.8"
+ecb = "0.1"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+regex = "1"
+unicode-normalization = "0.1"
+strsim = "0.11"
+url = "2"
+urlencoding = "2"
+http = "1"
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+anyhow = "1"
+dirs = "6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_System_Memory"
+] }

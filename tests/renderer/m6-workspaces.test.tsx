@@ -1,0 +1,390 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { parseLyrics } from '../../src/shared/lyrics';
+import type {
+  BatchProgressUpdate,
+  BatchSaveTrackInput,
+  RemovedLyricRecord,
+  TrackInfo,
+} from '../../src/shared/types';
+import { BatchWorkspace } from '../../src/renderer/src/features/batch/BatchWorkspace';
+import { YtmStartupPrompt } from '../../src/renderer/src/features/dialogs/YtmStartupPrompt';
+import { RemovedLyricsWorkspace } from '../../src/renderer/src/features/removed/RemovedLyricsWorkspace';
+import { SettingsWorkspace } from '../../src/renderer/src/features/settings/SettingsWorkspace';
+import { setTestElectronApi } from '../../src/renderer/src/services/electronBridge';
+import { batchStore } from '../../src/renderer/src/stores/batchStore';
+import { libraryStore } from '../../src/renderer/src/stores/libraryStore';
+import { setSettingsSnapshot, setYtmPromptOpen, uiStore } from '../../src/renderer/src/stores/uiStore';
+import { createMockElectronApi, makeRendererDefaultSettings } from './mockElectronApi';
+
+function makeTrack(id: string, format: 'flac' | 'wav', hasLyrics = false): TrackInfo {
+  const raw = hasLyrics ? '[00:01.00]Line one' : '';
+  return {
+    id,
+    filePath: `C:\\Music\\Track-${id}.${format}`,
+    fileName: `Track-${id}.${format}`,
+    folderPath: 'C:\\Music',
+    format,
+    fileSizeBytes: 4096,
+    modifiedAtMs: 1_700_000_000_000,
+    metadata: {
+      title: `Song ${id}`,
+      artist: 'Batch Artist',
+      album: 'Batch Album',
+      albumArtist: '',
+      durationSec: 180,
+      trackNumber: 1,
+      year: 2025,
+    },
+    embeddedLyricsRaw: raw || null,
+    extraLyricTags: [],
+    sidecarLrcPath: null,
+    sidecarLyricsRaw: null,
+    activeLyrics: parseLyrics(raw),
+    status: {
+      lyricType: hasLyrics ? 'synced' : 'empty',
+      source: hasLyrics ? 'embedded' : 'none',
+      hasEmbedded: hasLyrics && format !== 'wav',
+      hasSidecar: false,
+      extraTagCount: 0,
+    },
+  };
+}
+
+describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => {
+  beforeEach(() => {
+    setSettingsSnapshot({
+      ...makeRendererDefaultSettings(),
+      providers: [
+        { id: 'lrclib', enabled: true, priority: 1 },
+        { id: 'limusic', enabled: false, priority: 2 },
+        { id: 'netease', enabled: true, priority: 3 },
+      ],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    batchStore.setState({
+      running: false,
+      progress: null,
+      fetchResults: [],
+      saveResults: [],
+    });
+    libraryStore.setState({
+      folders: [],
+      tracks: [],
+      selectedTrackId: null,
+      checkedTrackIds: new Set(),
+      searchFilterText: '',
+      statusFilter: 'all',
+      loading: false,
+      scanning: false,
+      lastScanStats: null,
+    });
+    uiStore.setState((s) => ({
+      ...s,
+      activityTab: 'studio',
+      ytmPromptOpen: false,
+    }));
+    setTestElectronApi(null);
+    vi.restoreAllMocks();
+  });
+
+  it('BatchWorkspace fetches selected tracks, renders live progress, holds review items by default, and saves WAV as sidecar', async () => {
+    const flacTrack = makeTrack('f1', 'flac', false);
+    const wavTrack = makeTrack('w1', 'wav', false);
+    let emitProgress: ((u: BatchProgressUpdate) => void) | null = null;
+
+    const batchFetchLyrics = vi.fn(async () => {
+      emitProgress?.({
+        total: 2,
+        completed: 2,
+        succeeded: 1,
+        failed: 1,
+        currentTrackId: null,
+        currentFileName: null,
+      });
+      return [
+        {
+          trackId: wavTrack.id,
+          fileName: wavTrack.fileName,
+          status: 'matched' as const,
+          provider: 'lrclib' as const,
+          lyricType: 'synced' as const,
+          rawLyrics: '[00:01.00]Matched line',
+        },
+        {
+          trackId: flacTrack.id,
+          fileName: flacTrack.fileName,
+          status: 'needs_review' as const,
+          provider: 'netease' as const,
+          lyricType: 'synced' as const,
+          rawLyrics: '[00:01.00]Needs review line',
+          reviewReasons: ['Duration diff 8s'],
+        },
+      ];
+    });
+
+    const batchSaveLyrics = vi.fn(async (items: BatchSaveTrackInput[]) =>
+      items.map((item) => ({
+        trackId: item.trackId,
+        fileName: wavTrack.fileName,
+        filePath: item.filePath,
+        result: {
+          ok: true,
+          filePath: item.filePath,
+          sidecarLrcPath: 'C:\\Music\\Track-w1.lrc',
+          wroteEmbedded: false,
+          wroteSidecar: true,
+          verifiedType: 'synced' as const,
+        },
+      })),
+    );
+
+    const api = createMockElectronApi({
+      onBatchProgress: vi.fn((cb) => {
+        emitProgress = cb;
+        return () => {
+          emitProgress = null;
+        };
+      }),
+      batchFetchLyrics,
+      batchSaveLyrics,
+    });
+    setTestElectronApi(api);
+    libraryStore.setState((s) => ({ ...s, tracks: [flacTrack, wavTrack] }));
+
+    const user = userEvent.setup();
+    render(<BatchWorkspace />);
+
+    await user.click(screen.getByTestId('batch-fetch-btn'));
+    await waitFor(() => {
+      expect(batchFetchLyrics).toHaveBeenCalledWith([flacTrack.id, wavTrack.id]);
+      expect(screen.getByTestId('batch-progress-bar').textContent).toContain('2/2 (100%)');
+    });
+
+    expect(screen.getByTestId(`batch-row-${flacTrack.id}`).textContent).toContain('Duration diff 8s');
+
+    // Only matched track (w1) should be included by default; WAV uses sidecar mode.
+    await user.click(screen.getByTestId('batch-save-btn'));
+    await waitFor(() => {
+      expect(batchSaveLyrics).toHaveBeenCalledTimes(1);
+    });
+    expect(batchSaveLyrics.mock.calls[0]?.[0]).toEqual([
+      expect.objectContaining({
+        trackId: wavTrack.id,
+        mode: 'sidecar',
+      }),
+    ]);
+  });
+
+  it('RemovedLyricsWorkspace filters blacklisted records, restores individual entries, and confirms Restore All', async () => {
+    let records: RemovedLyricRecord[] = [
+      {
+        fingerprint: 'fp-111',
+        provider: 'lrclib',
+        title: 'Bad Match',
+        artist: 'Artist A',
+        album: 'Album A',
+        lyricType: 'synced',
+        lineCount: 2,
+        snippetLines: ['Line one', 'Line two'],
+        removedAt: 1_700_000_000_000,
+      },
+      {
+        fingerprint: 'fp-222',
+        provider: 'netease',
+        title: 'Another Song',
+        artist: 'Artist B',
+        album: 'Album B',
+        lyricType: 'word',
+        lineCount: 4,
+        snippetLines: ['Alpha', 'Beta'],
+        removedAt: 1_700_000_100_000,
+      },
+    ];
+
+    const api = createMockElectronApi({
+      listRemovedLyrics: vi.fn(async () => records),
+      restoreRemovedLyrics: vi.fn(async (fps) => {
+        records = records.filter((r) => !fps.includes(r.fingerprint));
+        return records;
+      }),
+      restoreAllRemovedLyrics: vi.fn(async () => {
+        records = [];
+        return records;
+      }),
+    });
+    setTestElectronApi(api);
+
+    const user = userEvent.setup();
+    render(<RemovedLyricsWorkspace />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('removed-item-fp-111')).toBeTruthy();
+      expect(screen.getByTestId('removed-item-fp-222')).toBeTruthy();
+    });
+
+    await user.type(screen.getByLabelText('Filter removed lyrics'), 'Another');
+    expect(screen.queryByTestId('removed-item-fp-111')).toBeNull();
+    expect(screen.getByTestId('removed-item-fp-222')).toBeTruthy();
+
+    await user.clear(screen.getByLabelText('Filter removed lyrics'));
+    await user.click(screen.getByRole('button', { name: 'Restore Bad Match' }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('removed-item-fp-111')).toBeNull();
+      expect(screen.getByTestId('removed-item-fp-222')).toBeTruthy();
+    });
+
+    await user.click(screen.getByTestId('removed-restore-all-btn'));
+    expect(await screen.findByTestId('confirm-dialog')).toBeTruthy();
+    await user.click(screen.getByTestId('confirm-dialog-confirm-btn'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('removed-item-fp-222')).toBeNull();
+    });
+  });
+
+  it('SettingsWorkspace renders Limusic privacy note, reorders providers, handles write-only secrets, and confirms Reset', async () => {
+    const base = uiStore.getState().settings;
+    const api = createMockElectronApi({
+      setSecret: vi.fn(async () => ({ ...base, hasMusixmatchToken: true })),
+      resetSettings: vi.fn(async () => base),
+    });
+    setTestElectronApi(api);
+
+    const user = userEvent.setup();
+    render(<SettingsWorkspace />);
+
+    // Change H: Limusic disabled by default & explicit privacy disclosure.
+    const limusicCheckbox = screen.getByLabelText('Enable limusic') as HTMLInputElement;
+    expect(limusicCheckbox.checked).toBe(false);
+    const limusicNote = screen.getByTestId('limusic-privacy-note').textContent ?? '';
+    expect(limusicNote).toContain('needs a YouTube Music match');
+    expect(limusicNote).toContain('video ID, title, artist, and length');
+
+    // Reorder provider priority (move limusic up to #1).
+    await user.click(screen.getByRole('button', { name: 'Move limusic up' }));
+    await waitFor(() => {
+      expect(api.updateSettings).toHaveBeenCalledWith({
+        providers: [
+          { id: 'limusic', enabled: false, priority: 1 },
+          { id: 'lrclib', enabled: true, priority: 2 },
+          { id: 'netease', enabled: true, priority: 3 },
+        ],
+      });
+    });
+
+    // Write-only secret handling clears field after Save.
+    const mxInput = screen.getByLabelText('Musixmatch User Token') as HTMLInputElement;
+    await user.type(mxInput, 'super-secret-mx');
+    await user.click(screen.getByRole('button', { name: 'Save Musixmatch User Token' }));
+    await waitFor(() => {
+      expect(api.setSecret).toHaveBeenCalledWith({
+        key: 'musixmatchToken',
+        value: 'super-secret-mx',
+      });
+      expect(mxInput.value).toBe('');
+      expect(screen.getByText('Configured')).toBeTruthy();
+    });
+
+    // Confirm dialog guards Reset Defaults.
+    await user.click(screen.getByTestId('settings-reset-btn'));
+    expect(await screen.findByTestId('confirm-dialog')).toBeTruthy();
+    await user.click(screen.getByTestId('confirm-dialog-confirm-btn'));
+    await waitFor(() => {
+      expect(api.resetSettings).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('SettingsWorkspace manages self-hosted Boidu URL, Musixmatch browser sign-in, and NetEase browser sign-in', async () => {
+    const base = makeRendererDefaultSettings();
+    setSettingsSnapshot(base);
+
+    const api = createMockElectronApi({
+      updateSettings: vi.fn(async (patch) => ({ ...base, ...patch })),
+      musixmatchSignIn: vi.fn(async () => ({
+        signedIn: true,
+        settings: { ...base, hasMusixmatchToken: true },
+      })),
+      neteaseSignIn: vi.fn(async () => ({
+        signedIn: true,
+        settings: { ...base, hasNeteaseCookie: true },
+      })),
+      neteaseSignOut: vi.fn(async () => ({
+        ...base,
+        hasNeteaseCookie: false,
+      })),
+    });
+    setTestElectronApi(api);
+
+    const user = userEvent.setup();
+    render(<SettingsWorkspace />);
+
+    const boiduUrlInput = screen.getByLabelText('Self-Hosted Boidu Base URL') as HTMLInputElement;
+    await user.clear(boiduUrlInput);
+    await user.type(boiduUrlInput, 'http://localhost:8080/getLyrics');
+    await user.click(screen.getByRole('button', { name: 'Save Self-Hosted Boidu Base URL' }));
+    await waitFor(() => {
+      expect(api.updateSettings).toHaveBeenCalledWith({
+        boiduBaseUrl: 'http://localhost:8080/getLyrics',
+      });
+    });
+
+    expect(screen.getByText(/www\.musixmatch\.com/i)).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: 'Musixmatch Browser Sign-In' }));
+    await waitFor(() => {
+      expect(api.musixmatchSignIn).toHaveBeenCalledTimes(1);
+      expect(uiStore.getState().settings.hasMusixmatchToken).toBe(true);
+    });
+
+    await user.click(screen.getByRole('button', { name: 'NetEase Browser Sign-In' }));
+    await waitFor(() => {
+      expect(api.neteaseSignIn).toHaveBeenCalledTimes(1);
+      expect(uiStore.getState().settings.hasNeteaseCookie).toBe(true);
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Sign Out NetEase' }));
+    await waitFor(() => {
+      expect(api.neteaseSignOut).toHaveBeenCalledTimes(1);
+      expect(uiStore.getState().settings.hasNeteaseCookie).toBe(false);
+    });
+  });
+
+  it('YtmStartupPrompt persists dont-show-again and initiates browser sign-in', async () => {
+    const settings = makeRendererDefaultSettings();
+    const api = createMockElectronApi({
+      ytMusicSignIn: vi.fn(async () => ({
+        signedIn: true,
+        settings: { ...settings, hasYtMusicCookies: true },
+      })),
+    });
+    setTestElectronApi(api);
+    setSettingsSnapshot({ ...settings, ytMusicShowSignInPrompt: true });
+    setYtmPromptOpen(true);
+
+    const user = userEvent.setup();
+    render(<YtmStartupPrompt />);
+
+    expect(screen.getByTestId('ytm-startup-prompt')).toBeTruthy();
+    await user.click(screen.getByLabelText("Don't show this prompt again"));
+    await user.click(screen.getByRole('button', { name: 'Not Now' }));
+
+    await waitFor(() => {
+      expect(api.ytMusicSetShowPrompt).toHaveBeenCalledWith(false);
+      expect(screen.queryByTestId('ytm-startup-prompt')).toBeNull();
+    });
+
+    // Reopen and sign in.
+    setYtmPromptOpen(true);
+    await user.click(await screen.findByTestId('ytm-prompt-signin-btn'));
+    await waitFor(() => {
+      expect(api.ytMusicSignIn).toHaveBeenCalledTimes(1);
+      expect(uiStore.getState().settings.hasYtMusicCookies).toBe(true);
+    });
+  });
+});

@@ -1,0 +1,126 @@
+/*
+ * Single source of truth for all design and color tokens in Lyrics Embedder 3.
+ * Components must reference these CSS custom properties and never embed color literals.
+ */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Graphite Surfaces */
+  --bg-app: #111318;
+  --bg-surface: #171a21;
+  --bg-elevated: #1e222b;
+  --bg-hover: #252a35;
+  --bg-active: #2c3342;
+  --bg-input: #0e1015;
+  --bg-stage: #0d0f13;
+  --bg-overlay: rgba(8, 10, 14, 0.72);
+
+  /* Borders */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-focus: #38bdf8;
+
+  /* Text */
+  --text-primary: #edf2f7;
+  --text-secondary: #9aa6b8;
+  --text-muted: #697486;
+  --text-inverse: #081219;
+
+  /* Sky-Cyan Accent */
+  --accent: #38bdf8;
+  --accent-hover: #60cbf9;
+  --accent-active: #0ea5e9;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-glow: rgba(56, 189, 248, 0.42);
+
+  /* Semantic Statuses */
+  --status-ok: #34d399;
+  --status-ok-soft: rgba(52, 211, 153, 0.14);
+  --status-warn: #fbbf24;
+  --status-warn-soft: rgba(251, 191, 36, 0.14);
+  --status-error: #f87171;
+  --status-error-soft: rgba(248, 113, 113, 0.14);
+
+  /* Lyric Type & Role Accents */
+  --badge-word: #38bdf8;
+  --badge-word-bg: rgba(56, 189, 248, 0.14);
+  --badge-synced: #a78bfa;
+  --badge-synced-bg: rgba(167, 139, 250, 0.15);
+  --badge-plain: #94a3b8;
+  --badge-plain-bg: rgba(148, 163, 184, 0.14);
+  --badge-empty: #64748b;
+  --badge-empty-bg: rgba(100, 116, 139, 0.12);
+
+  --role-primary: #38bdf8;
+  --role-translation: #34d399;
+  --role-romanization: #f59e0b;
+  --role-extra: #a78bfa;
+
+  /* Typography & Stage Defaults */
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Consolas', monospace;
+  --stage-line-height: 1.333;
+  --stage-inactive-opacity: 0.3;
+  --stage-inactive-scale: 0.95;
+  --stage-active-anchor: 37%;
+  --stage-roma-ratio: 0.53;
+  --stage-trans-ratio: 0.67;
+
+  /* Elevations */
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.62);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  --bg-app: #f3f5f8;
+  --bg-surface: #ffffff;
+  --bg-elevated: #e9edf3;
+  --bg-hover: #dfe5ee;
+  --bg-active: #d3dce8;
+  --bg-input: #f8fafc;
+  --bg-stage: #f8fafc;
+  --bg-overlay: rgba(15, 23, 42, 0.45);
+
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --border-focus: #0284c7;
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-inverse: #ffffff;
+
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --accent-active: #075985;
+  --accent-soft: rgba(2, 132, 199, 0.12);
+  --accent-glow: rgba(2, 132, 199, 0.28);
+
+  --status-ok: #059669;
+  --status-ok-soft: rgba(5, 150, 105, 0.12);
+  --status-warn: #d97706;
+  --status-warn-soft: rgba(217, 119, 6, 0.12);
+  --status-error: #dc2626;
+  --status-error-soft: rgba(220, 38, 38, 0.12);
+
+  --badge-word: #0284c7;
+  --badge-word-bg: rgba(2, 132, 199, 0.12);
+  --badge-synced: #7c3aed;
+  --badge-synced-bg: rgba(124, 58, 237, 0.12);
+  --badge-plain: #475569;
+  --badge-plain-bg: rgba(71, 85, 105, 0.12);
+  --badge-empty: #64748b;
+  --badge-empty-bg: rgba(100, 116, 139, 0.1);
+
+  --role-primary: #0284c7;
+  --role-translation: #059669;
+  --role-romanization: #d97706;
+  --role-extra: #7c3aed;
+
+  --shadow-popover: 0 10px 28px rgba(15, 23, 42, 0.14);
+  --shadow-modal: 0 20px 50px rgba(15, 23, 42, 0.2);
+}

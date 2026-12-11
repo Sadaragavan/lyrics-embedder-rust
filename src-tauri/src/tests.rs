@@ -1,0 +1,2286 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use base64::Engine as _;
+
+use crate::audio::media_protocol::handle_media_request;
+use crate::audio::path_auth::{authorize_audio_path, is_temp_artifact_name};
+use crate::audio::save_pipeline::{run_save_pipeline, SavePipelineInput, UnloadForSaveFn};
+use crate::audio::taglib_handler::{
+    read_audio_tags, verify_written_audio_lyrics, write_audio_lyrics_to_file,
+};
+use crate::auth::musixmatch_auth::{
+    extract_musixmatch_session_from_cookies, extract_musixmatch_session_from_html,
+    extract_musixmatch_token_from_cookies, fetch_and_save_musixmatch_token,
+    is_valid_musixmatch_user_token, parse_musixmatch_manual_input, DEFAULT_MXM_APP_ID,
+};
+use crate::auth::netease_webview::{
+    extract_netease_music_u_cookie, normalize_netease_music_u,
+};
+use crate::auth::webview_session::{should_allow_popup_url, CookiePair};
+use crate::auth::ytmusic_webview::extract_authenticated_ytm_cookie_header;
+use crate::library::scanner::scan_library_folders;
+use crate::logging::{sanitize_log_message, write_log_line_to_paths};
+use crate::lyrics::{compute_lyric_fingerprint, parse_lyrics, serialize_lyrics};
+use crate::persistence::dpapi::{DpapiAdapter, SystemDpapiAdapter};
+use crate::persistence::settings_store::validate_boidu_base_url;
+use crate::persistence::{
+    validate_ai_base_url, DraftsStore, LayerRecordStore, RemovedLyricsStore, ResolvedSecrets,
+    SecretsStore, SettingsStore,
+};
+use crate::persistence::settings_store::create_default_settings;
+use crate::providers::adapters::musixmatch_signing::{
+    clear_signing_cache_for_origin, extract_signing_bundle_from_js, hmac_sha256,
+    seed_expired_signing_cache_for_test, sign_musixmatch_url, utc_yyyymmdd_from_unix_secs,
+};
+use crate::providers::adapters::{
+    boidu, kugou, limusic, lrclib, lyricsplus, musixmatch, netease, qqmusic, unison,
+    ytmusic_innertube,
+};
+use crate::providers::http_client::ProviderHttpClient;
+use crate::providers::orchestrator::{
+    run_single_provider, search_track_with_priority, split_trailing_by_artist,
+    strip_known_artist_suffix, OrchestratorConfig,
+};
+use crate::providers::qrc_crypto::{
+    decode_kugou_krc_bytes, decode_qqmusic_qrc_hex, decrypt_netease_eapi_bytes,
+    encrypt_netease_eapi_params,
+};
+use crate::providers::search_cache::{build_search_cache_key, LyricsSearchCache};
+use crate::services::network_blocker::NetworkBlockerService;
+use crate::state::AppState;
+use crate::types::{
+    AudioFormat, DraftEntry, LyricLayerRole, LyricType, ProviderConfig, ProviderErrorCode,
+    ProviderId, ProviderSearchQuery, RemoveLyricInput, SaveMode, SecretKeyName,
+};
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+// Synthetic binary builders matching our Node audio-fixtures generators cleanly in Rust tests
+fn create_wav_bytes(samples: usize) -> Vec<u8> {
+    let data_size = (samples * 2) as u32;
+    let mut b = Vec::with_capacity(44 + data_size as usize);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data_size).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&44100u32.to_le_bytes());
+    b.extend_from_slice(&(44100u32 * 2).to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data_size.to_le_bytes());
+    b.resize(44 + data_size as usize, 0);
+    b
+}
+
+fn create_flac_bytes(title: &str, artist: &str, lyrics: Option<&str>) -> Vec<u8> {
+    let mut comments = vec![format!("TITLE={title}"), format!("ARTIST={artist}")];
+    if let Some(l) = lyrics {
+        comments.push(format!("LYRICS={l}"));
+    }
+    let mut vc = Vec::new();
+    let vendor = b"LyricsEmbedder4";
+    vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    vc.extend_from_slice(vendor);
+    vc.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+    for c in comments {
+        vc.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        vc.extend_from_slice(c.as_bytes());
+    }
+
+    let mut si = [0u8; 34];
+    si[0..2].copy_from_slice(&4096u16.to_be_bytes());
+    si[2..4].copy_from_slice(&4096u16.to_be_bytes());
+    let packed: u64 = (44100u64 << 44) | (15u64 << 36) | 44100u64;
+    si[10..18].copy_from_slice(&packed.to_be_bytes());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"fLaC");
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 34]);
+    out.extend_from_slice(&si);
+    let vc_len = vc.len() as u32;
+    out.push(0x84);
+    out.push(((vc_len >> 16) & 0xff) as u8);
+    out.push(((vc_len >> 8) & 0xff) as u8);
+    out.push((vc_len & 0xff) as u8);
+    out.extend_from_slice(&vc);
+    out
+}
+
+fn build_id3_text_frame(id: &[u8; 4], text: &str) -> Vec<u8> {
+    let mut payload = vec![0x03u8]; // UTF-8
+    payload.extend_from_slice(text.as_bytes());
+    let mut frame = Vec::new();
+    frame.extend_from_slice(id);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+fn build_id3_uslt_frame(desc: &str, text: &str) -> Vec<u8> {
+    let mut payload = vec![0x03u8];
+    payload.extend_from_slice(b"eng");
+    payload.extend_from_slice(desc.as_bytes());
+    payload.push(0x00);
+    payload.extend_from_slice(text.as_bytes());
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"USLT");
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+fn create_mp3_bytes(title: &str, artist: &str, uslt_frames: &[(&str, &str)]) -> Vec<u8> {
+    let mut frames = Vec::new();
+    frames.extend_from_slice(&build_id3_text_frame(b"TIT2", title));
+    frames.extend_from_slice(&build_id3_text_frame(b"TPE1", artist));
+    for (desc, txt) in uslt_frames {
+        frames.extend_from_slice(&build_id3_uslt_frame(desc, txt));
+    }
+    let sz = frames.len() as u32;
+    let syncsafe = [
+        ((sz >> 21) & 0x7f) as u8,
+        ((sz >> 14) & 0x7f) as u8,
+        ((sz >> 7) & 0x7f) as u8,
+        (sz & 0x7f) as u8,
+    ];
+    let mut out = Vec::new();
+    out.extend_from_slice(b"ID3");
+    out.extend_from_slice(&[3, 0, 0]);
+    out.extend_from_slice(&syncsafe);
+    out.extend_from_slice(&frames);
+    let mut mp3_frame = vec![0u8; 417];
+    mp3_frame[0..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+    for _ in 0..10 {
+        out.extend_from_slice(&mp3_frame);
+    }
+    out
+}
+
+fn ogg_crc(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &b in data {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            crc = if (crc & 0x8000_0000) != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn build_ogg_page(packet: &[u8], header_type: u8, granule: u64, serial: u32, seq: u32) -> Vec<u8> {
+    let mut segs = Vec::new();
+    let mut rem = packet.len();
+    while rem >= 255 {
+        segs.push(255u8);
+        rem -= 255;
+    }
+    segs.push(rem as u8);
+    let mut page = Vec::with_capacity(27 + segs.len() + packet.len());
+    page.extend_from_slice(b"OggS");
+    page.push(0);
+    page.push(header_type);
+    page.extend_from_slice(&granule.to_le_bytes());
+    page.extend_from_slice(&serial.to_le_bytes());
+    page.extend_from_slice(&seq.to_le_bytes());
+    page.extend_from_slice(&0u32.to_le_bytes());
+    page.push(segs.len() as u8);
+    page.extend_from_slice(&segs);
+    page.extend_from_slice(packet);
+    let crc = ogg_crc(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+fn create_opus_bytes(title: &str, artist: &str) -> Vec<u8> {
+    let mut head = [0u8; 19];
+    head[0..8].copy_from_slice(b"OpusHead");
+    head[8] = 1;
+    head[9] = 1;
+    head[10..12].copy_from_slice(&312u16.to_le_bytes());
+    head[12..16].copy_from_slice(&48000u32.to_le_bytes());
+
+    let comments = [format!("TITLE={title}"), format!("ARTIST={artist}")];
+    let mut tags = Vec::new();
+    tags.extend_from_slice(b"OpusTags");
+    let v = b"LyricsEmbedder4";
+    tags.extend_from_slice(&(v.len() as u32).to_le_bytes());
+    tags.extend_from_slice(v);
+    tags.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+    for c in comments {
+        tags.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        tags.extend_from_slice(c.as_bytes());
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&build_ogg_page(&head, 0x02, 0, 1, 0));
+    out.extend_from_slice(&build_ogg_page(&tags, 0x00, 0, 1, 1));
+    out.extend_from_slice(&build_ogg_page(&[0xf8, 0xff, 0xfe], 0x04, 960, 1, 2));
+    out
+}
+
+fn mp4_box(tag: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+    let body_len: usize = parts.iter().map(|p| p.len()).sum();
+    let mut b = Vec::with_capacity(8 + body_len);
+    b.extend_from_slice(&((8 + body_len) as u32).to_be_bytes());
+    b.extend_from_slice(tag);
+    for p in parts {
+        b.extend_from_slice(p);
+    }
+    b
+}
+
+fn mp4_full_box(tag: &[u8; 4], version: u8, flags: u32, parts: &[&[u8]]) -> Vec<u8> {
+    let mut hdr = vec![version, ((flags >> 16) & 0xff) as u8, ((flags >> 8) & 0xff) as u8, (flags & 0xff) as u8];
+    for p in parts {
+        hdr.extend_from_slice(p);
+    }
+    mp4_box(tag, &[&hdr])
+}
+
+fn mp4_ilst_text(tag: &[u8; 4], text: &str) -> Vec<u8> {
+    let data = mp4_full_box(b"data", 0, 1, &[&[0u8; 4], text.as_bytes()]);
+    mp4_box(tag, &[&data])
+}
+
+fn mp4_ilst_freeform(mean: &str, name: &str, text: &str) -> Vec<u8> {
+    let m = mp4_full_box(b"mean", 0, 0, &[mean.as_bytes()]);
+    let n = mp4_full_box(b"name", 0, 0, &[name.as_bytes()]);
+    let d = mp4_full_box(b"data", 0, 1, &[&[0u8; 4], text.as_bytes()]);
+    mp4_box(b"----", &[&m, &n, &d])
+}
+
+fn create_m4a_bytes(title: &str, artist: &str, freeform: Option<(&str, &str, &str)>) -> Vec<u8> {
+    let ftyp = mp4_box(b"ftyp", &[b"M4A ", &[0u8; 4], b"M4A ", b"mp42", b"isom"]);
+    let mut mvhd_b = [0u8; 96];
+    mvhd_b[8..12].copy_from_slice(&44100u32.to_be_bytes());
+    mvhd_b[12..16].copy_from_slice(&44100u32.to_be_bytes());
+    mvhd_b[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd_b[20..22].copy_from_slice(&0x0100u16.to_be_bytes());
+    mvhd_b[32..36].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd_b[48..52].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd_b[64..68].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    mvhd_b[92..96].copy_from_slice(&2u32.to_be_bytes());
+    let mvhd = mp4_full_box(b"mvhd", 0, 0, &[&mvhd_b]);
+
+    let mut tkhd_b = [0u8; 80];
+    tkhd_b[8..12].copy_from_slice(&1u32.to_be_bytes());
+    tkhd_b[16..20].copy_from_slice(&44100u32.to_be_bytes());
+    tkhd_b[32..34].copy_from_slice(&0x0100u16.to_be_bytes());
+    tkhd_b[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_b[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_b[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    let tkhd = mp4_full_box(b"tkhd", 0, 7, &[&tkhd_b]);
+
+    let mut mdhd_b = [0u8; 20];
+    mdhd_b[8..12].copy_from_slice(&44100u32.to_be_bytes());
+    mdhd_b[12..16].copy_from_slice(&44100u32.to_be_bytes());
+    mdhd_b[16..18].copy_from_slice(&0x55c4u16.to_be_bytes());
+    let mdhd = mp4_full_box(b"mdhd", 0, 0, &[&mdhd_b]);
+    let hdlr_s = mp4_full_box(b"hdlr", 0, 0, &[&[0u8; 4], b"soun", &[0u8; 12], b"SoundHandler\0"]);
+    let smhd = mp4_full_box(b"smhd", 0, 0, &[&[0u8; 4]]);
+    let url_b = mp4_full_box(b"url ", 0, 1, &[]);
+    let dref = mp4_full_box(b"dref", 0, 0, &[&1u32.to_be_bytes(), &url_b]);
+    let dinf = mp4_box(b"dinf", &[&dref]);
+    let esds = mp4_full_box(
+        b"esds",
+        0,
+        0,
+        &[&[
+            0x03, 0x19, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0xf4, 0x00, 0x00, 0x01, 0xf4, 0x00, 0x05, 0x02, 0x12, 0x10, 0x06, 0x01, 0x02,
+        ]],
+    );
+    let mut mp4a_h = [0u8; 28];
+    mp4a_h[6..8].copy_from_slice(&1u16.to_be_bytes());
+    mp4a_h[16..18].copy_from_slice(&2u16.to_be_bytes());
+    mp4a_h[18..20].copy_from_slice(&16u16.to_be_bytes());
+    mp4a_h[24..28].copy_from_slice(&(44100u32 << 16).to_be_bytes());
+    let mp4a = mp4_box(b"mp4a", &[&mp4a_h, &esds]);
+    let stsd = mp4_full_box(b"stsd", 0, 0, &[&1u32.to_be_bytes(), &mp4a]);
+    let mut stts_b = [0u8; 12];
+    stts_b[0..4].copy_from_slice(&1u32.to_be_bytes());
+    stts_b[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts_b[8..12].copy_from_slice(&44100u32.to_be_bytes());
+    let stts = mp4_full_box(b"stts", 0, 0, &[&stts_b]);
+    let mut stsc_b = [0u8; 16];
+    stsc_b[0..4].copy_from_slice(&1u32.to_be_bytes());
+    stsc_b[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc_b[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc_b[12..16].copy_from_slice(&1u32.to_be_bytes());
+    let stsc = mp4_full_box(b"stsc", 0, 0, &[&stsc_b]);
+    let mut stsz_b = [0u8; 12];
+    stsz_b[0..4].copy_from_slice(&8u32.to_be_bytes());
+    stsz_b[4..8].copy_from_slice(&1u32.to_be_bytes());
+    let stsz = mp4_full_box(b"stsz", 0, 0, &[&stsz_b]);
+
+    let t_atom = mp4_ilst_text(b"\xa9nam", title);
+    let a_atom = mp4_ilst_text(b"\xa9ART", artist);
+    let mut ilst_parts: Vec<Vec<u8>> = vec![t_atom, a_atom];
+    if let Some((mean, name, val)) = freeform {
+        ilst_parts.push(mp4_ilst_freeform(mean, name, val));
+    }
+    let ilst_refs: Vec<&[u8]> = ilst_parts.iter().map(Vec::as_slice).collect();
+    let ilst = mp4_box(b"ilst", &ilst_refs);
+    let hdlr_m = mp4_full_box(b"hdlr", 0, 0, &[&[0u8; 4], b"mdir", b"appl", &[0u8; 9]]);
+    let meta = mp4_full_box(b"meta", 0, 0, &[&hdlr_m, &ilst]);
+    let udta = mp4_box(b"udta", &[&meta]);
+
+    let build_moov = |offset: u32| {
+        let mut stco_b = [0u8; 8];
+        stco_b[0..4].copy_from_slice(&1u32.to_be_bytes());
+        stco_b[4..8].copy_from_slice(&offset.to_be_bytes());
+        let stco = mp4_full_box(b"stco", 0, 0, &[&stco_b]);
+        let stbl = mp4_box(b"stbl", &[&stsd, &stts, &stsc, &stsz, &stco]);
+        let minf = mp4_box(b"minf", &[&smhd, &dinf, &stbl]);
+        let mdia = mp4_box(b"mdia", &[&mdhd, &hdlr_s, &minf]);
+        let trak = mp4_box(b"trak", &[&tkhd, &mdia]);
+        mp4_box(b"moov", &[&mvhd, &trak, &udta])
+    };
+    let draft = build_moov(0);
+    let moov = build_moov((ftyp.len() + draft.len() + 8) as u32);
+    let mdat = mp4_box(b"mdat", &[&[0u8; 8]]);
+    [ftyp, moov, mdat].concat()
+}
+
+#[test]
+fn test_lyrics_parse_offset_roles_and_serialize() {
+    let raw = "[ti:Test]\n[offset:500]\n[00:01.00]<00:01.00>Hello <00:01.40>world\n[00:01.00]Bonjour le monde\n[00:01.00]haro warudo";
+    let doc = parse_lyrics(raw);
+    assert_eq!(doc.lyric_type, LyricType::Word);
+    assert_eq!(doc.offset_applied_ms, 500);
+    assert_eq!(doc.lines[0].time_ms, Some(1500));
+    let out_strip = serialize_lyrics(&doc, false);
+    assert!(!out_strip.contains("<00:"));
+    assert!(!out_strip.contains("[offset:"));
+}
+
+#[test]
+fn test_dpapi_secrets_and_removed_stores() {
+    let dir = make_temp_dir("le4-stores");
+    let dpapi = Arc::new(SystemDpapiAdapter);
+    let enc = dpapi.protect(b"super-secret-value").unwrap();
+    assert_ne!(enc, b"super-secret-value");
+    assert_eq!(dpapi.unprotect(&enc).unwrap(), b"super-secret-value");
+
+    let secrets = SecretsStore::new(&dir, dpapi.clone());
+    let status = secrets
+        .set_secret(SecretKeyName::MusixmatchToken, "mx-token-123")
+        .unwrap();
+    assert!(status.has_musixmatch_token);
+    assert_eq!(
+        secrets.get_resolved().musixmatch_token.as_deref(),
+        Some("mx-token-123")
+    );
+    secrets.delete_secret(SecretKeyName::MusixmatchToken).unwrap();
+    assert!(!secrets.get_status().has_musixmatch_token);
+
+    let removed = RemovedLyricsStore::new(&dir);
+    let recs = removed
+        .add(RemoveLyricInput {
+            raw_lyrics: "[00:01.00]Bad lyric".to_string(),
+            provider: ProviderId::Lrclib,
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            album: "".to_string(),
+            lyric_type: LyricType::Synced,
+            line_count: 1,
+        })
+        .unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        recs[0].fingerprint,
+        compute_lyric_fingerprint("[00:01.00]Bad lyric")
+    );
+
+    let settings_store = SettingsStore::new(&dir);
+    let defaults = settings_store.load();
+    let limusic = defaults
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::Limusic)
+        .unwrap();
+    assert!(!limusic.enabled);
+    assert!(validate_ai_base_url("https://api.openai.com/v1").is_some());
+    assert!(validate_ai_base_url("http://127.0.0.1:11434/v1").is_some());
+    assert!(validate_ai_base_url("http://example.com/v1").is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_path_auth_and_media_protocol_ranges() {
+    let dir = make_temp_dir("le4-media");
+    let music = dir.join("music");
+    let outside = dir.join("outside");
+    fs::create_dir_all(&music).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let wav_p = music.join("test.wav");
+    let out_p = outside.join("secret.wav");
+    fs::write(&wav_p, create_wav_bytes(500)).unwrap();
+    fs::write(&out_p, create_wav_bytes(500)).unwrap();
+
+    let allowed = vec![music.to_string_lossy().to_string()];
+    assert!(authorize_audio_path(&wav_p, &allowed).is_ok());
+    assert!(authorize_audio_path(&out_p, &allowed).is_err());
+    assert!(is_temp_artifact_name(".tmp.track.flac"));
+    assert!(is_temp_artifact_name("~$file.mp3"));
+
+    let req_range = http::Request::builder()
+        .method("GET")
+        .header("Range", "bytes=0-15")
+        .body(Vec::new())
+        .unwrap();
+    let resp_206 = handle_media_request(&req_range, Some(&wav_p), &allowed);
+    assert_eq!(resp_206.status(), http::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp_206.body().len(), 16);
+
+    let req_oob = http::Request::builder()
+        .method("GET")
+        .header("Range", "bytes=999999-")
+        .body(Vec::new())
+        .unwrap();
+    assert_eq!(
+        handle_media_request(&req_oob, Some(&wav_p), &allowed).status(),
+        http::StatusCode::RANGE_NOT_SATISFIABLE
+    );
+
+    let req_head = http::Request::builder()
+        .method("HEAD")
+        .body(Vec::new())
+        .unwrap();
+    let resp_head = handle_media_request(&req_head, Some(&wav_p), &allowed);
+    assert_eq!(resp_head.status(), http::StatusCode::OK);
+    assert!(resp_head.body().is_empty());
+
+    assert_eq!(
+        handle_media_request(&req_head, Some(&out_p), &allowed).status(),
+        http::StatusCode::FORBIDDEN
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
+    let dir = make_temp_dir("le4-audio");
+    let music = dir.join("lib");
+    let app_data = dir.join("appdata");
+    fs::create_dir_all(&music).unwrap();
+    fs::create_dir_all(&app_data).unwrap();
+
+    let flac_p = music.join("track.flac");
+    let opus_p = music.join("track.opus");
+    let m4a_p = music.join("track.m4a");
+    let mp3_p = music.join("track.mp3");
+    let wav_p = music.join("track.wav");
+    fs::write(&flac_p, create_flac_bytes("T1", "A1", None)).unwrap();
+    fs::write(&opus_p, create_opus_bytes("T2", "A2")).unwrap();
+    fs::write(
+        &m4a_p,
+        create_m4a_bytes(
+            "T4",
+            "A4",
+            Some(("com.apple.iTunes", "LYRICS-EXTRA", "Old freeform atom")),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &mp3_p,
+        create_mp3_bytes("T3", "A3", &[("", "[00:01.00]Primary"), ("spa", "Extra")]),
+    )
+    .unwrap();
+    let wav_bytes = create_wav_bytes(300);
+    fs::write(&wav_p, &wav_bytes).unwrap();
+
+    // Test read + write + verify on FLAC, OPUS & M4A (including freeform LYRICS* removal!)
+    for p in [&flac_p, &opus_p, &m4a_p] {
+        write_audio_lyrics_to_file(p, "[00:02.00]Synced line", true).unwrap();
+        assert!(verify_written_audio_lyrics(p, "[00:02.00]Synced line", true).unwrap());
+    }
+
+    // Test MP3 secondary USLT cleanup flag
+    let mp3_before = read_audio_tags(&mp3_p).unwrap();
+    assert_eq!(mp3_before.format, AudioFormat::Mp3);
+    assert_eq!(mp3_before.extra_lyric_tags.len(), 1);
+    write_audio_lyrics_to_file(&mp3_p, "[00:03.00]Updated MP3", true).unwrap();
+    let mp3_after = read_audio_tags(&mp3_p).unwrap();
+    assert_eq!(
+        mp3_after.embedded_lyrics_raw.as_deref(),
+        Some("[00:03.00]Updated MP3")
+    );
+    assert!(mp3_after.extra_lyric_tags.is_empty());
+
+    // Run save pipeline on WAV (forces sidecar) & FLAC with backup + draft cleanup + layer record
+    let dpapi = Arc::new(SystemDpapiAdapter);
+    let drafts = DraftsStore::new(&app_data);
+    let layers = LayerRecordStore::new(&app_data, dpapi);
+    let settings = SettingsStore::new(&app_data).load();
+    let allowed = vec![music.to_string_lossy().to_string()];
+    let unload: UnloadForSaveFn = Arc::new(|_| Box::pin(async {}));
+
+    drafts
+        .save_draft(DraftEntry {
+            track_id: "t-flac".to_string(),
+            file_path: flac_p.to_string_lossy().to_string(),
+            raw_text: "draft".to_string(),
+            keep_word_timestamps: true,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+
+    let flac_save = run_save_pipeline(
+        SavePipelineInput {
+            track_id: "t-flac".to_string(),
+            file_path: flac_p.to_string_lossy().to_string(),
+            raw_lyrics: "[00:01.00]Line\n[00:01.00]Linea".to_string(),
+            mode: SaveMode::Both,
+            remove_extra_lyric_tags: true,
+            create_backup: true,
+            line_roles: Some(vec![vec![LyricLayerRole::Primary, LyricLayerRole::Translation]]),
+        },
+        &allowed,
+        &settings,
+        &drafts,
+        &layers,
+        &unload,
+    )
+    .await;
+    assert!(flac_save.ok);
+    assert!(flac_save.wrote_embedded);
+    assert!(flac_save.wrote_sidecar);
+    assert!(flac_save.backup_path.is_some());
+    assert!(drafts.load().is_empty());
+
+    let wav_save = run_save_pipeline(
+        SavePipelineInput {
+            track_id: "t-wav".to_string(),
+            file_path: wav_p.to_string_lossy().to_string(),
+            raw_lyrics: "[00:01.00]Wave line".to_string(),
+            mode: SaveMode::Embedded,
+            remove_extra_lyric_tags: true,
+            create_backup: false,
+            line_roles: None,
+        },
+        &allowed,
+        &settings,
+        &drafts,
+        &layers,
+        &unload,
+    )
+    .await;
+    assert!(wav_save.ok);
+    assert!(!wav_save.wrote_embedded);
+    assert!(wav_save.wrote_sidecar);
+    assert_eq!(fs::read(&wav_p).unwrap(), wav_bytes);
+    assert_eq!(
+        fs::read_to_string(music.join("track.lrc")).unwrap(),
+        "[00:01.00]Wave line"
+    );
+
+    let (tracks, stats) = scan_library_folders(&allowed, &[], &layers, false);
+    assert_eq!(stats.added, 5);
+    assert_eq!(tracks.len(), 5);
+    let (_, stats2) = scan_library_folders(&allowed, &tracks, &layers, false);
+    assert_eq!(stats2.re_read, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_crypto_and_ytm_cookie_extraction() {
+    let enc = encrypt_netease_eapi_params("/api/test", r#"{"id":1}"#);
+    let dec = decrypt_netease_eapi_bytes(&hex::decode(enc).unwrap()).unwrap();
+    assert!(dec.contains("/api/test"));
+
+    let mut krc_payload = Vec::new();
+    let mut enc_z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc_z
+        .write_all(b"[1000,500]<0,200,0>Hi <200,300,0>world")
+        .unwrap();
+    let compressed = enc_z.finish().unwrap();
+    krc_payload.extend_from_slice(b"krc1");
+    let key = [
+        0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e,
+        0x69,
+    ];
+    for (i, b) in compressed.iter().enumerate() {
+        krc_payload.push(b ^ key[i & 15]);
+    }
+    let decoded_krc = decode_kugou_krc_bytes(&krc_payload).unwrap();
+    let (krc_lrc, _, _, _) = kugou::parse_kugou_krc_text(&decoded_krc);
+    assert!(krc_lrc.contains("<00:01.00>Hi <00:01.20>world"));
+
+    let yrc = netease::parse_netease_yrc("[1000,1000](1000,400,0)Hel(1400,600,0)lo");
+    assert_eq!(yrc, "[00:01.00]<00:01.00>Hel<00:01.40>lo");
+
+    let qrc = qqmusic::parse_qq_qrc_xml(r#"<Lyric_1 LyricContent="[1000,1000]Hello(1000,500) world(1500,500)"/>"#);
+    assert_eq!(qrc, "[00:01.00]<00:01.00>Hello<00:01.50> world");
+
+    let _ = decode_qqmusic_qrc_hex;
+
+    assert!(extract_authenticated_ytm_cookie_header(&[CookiePair {
+        name: "PREF".into(),
+        value: "1".into(),
+        domain: ".youtube.com".into()
+    }])
+    .is_none());
+    let valid_cookie = extract_authenticated_ytm_cookie_header(&[
+        CookiePair {
+            name: "__Secure-3PAPISID".into(),
+            value: "sap123".into(),
+            domain: ".youtube.com".into(),
+        },
+        CookiePair {
+            name: "__Secure-3PSID".into(),
+            value: "sid456".into(),
+            domain: "music.youtube.com".into(),
+        },
+        CookiePair {
+            name: "OTHER".into(),
+            value: "ignored".into(),
+            domain: "example.com".into(),
+        },
+    ])
+    .unwrap();
+    assert!(valid_cookie.contains("__Secure-3PAPISID=sap123"));
+    assert!(!valid_cookie.contains("ignored"));
+
+    let host_priority = extract_authenticated_ytm_cookie_header(&[
+        CookiePair {
+            name: "PREF".into(),
+            value: "specific".into(),
+            domain: "music.youtube.com".into(),
+        },
+        CookiePair {
+            name: "PREF".into(),
+            value: "broad".into(),
+            domain: ".youtube.com".into(),
+        },
+        CookiePair {
+            name: "__Secure-1PAPISID".into(),
+            value: "sap1".into(),
+            domain: ".youtube.com".into(),
+        },
+        CookiePair {
+            name: "__Secure-1PSID".into(),
+            value: "sid1".into(),
+            domain: ".youtube.com".into(),
+        },
+    ])
+    .unwrap();
+    assert!(host_priority.contains("PREF=specific"));
+    assert!(!host_priority.contains("PREF=broad"));
+}
+
+#[tokio::test]
+async fn test_limusic_and_lrclib_offline_adapters() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().take(5).flatten() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let req = String::from_utf8_lossy(&buf);
+            let body = if req.contains("/v1/lyrics/vid123") {
+                r#"{"origin":"unison","authors":["A1","A2"],"lines":[{"time_ms":1000,"words":[{"text":"Hi ","start_ms":1000,"end_ms":1400},{"text":"there","start_ms":1400,"end_ms":1800}],"translation":"Hola"}]}"#
+            } else {
+                r#"{"id":1,"trackName":"Song","artistName":"Artist","duration":180,"syncedLyrics":"[00:01.00]Synced line"}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    std::env::set_var("LRC_EMBEDDER_TEST_LIMUSIC_URL", format!("http://127.0.0.1:{port}"));
+    std::env::set_var("LRC_EMBEDDER_TEST_LRCLIB_URL", format!("http://127.0.0.1:{port}"));
+    let _ = Path::new(".");
+
+    let blocker = Arc::new(NetworkBlockerService::from_env());
+    let http = ProviderHttpClient::new(blocker);
+
+    let (no_vid, _) = limusic::search(
+        &ProviderSearchQuery {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_sec: Some(180.0),
+            query_text: None,
+            youtube_video_id: None,
+            youtube_match_confidence: None,
+        },
+        5.0,
+        &http,
+    )
+    .await
+    .unwrap();
+    assert!(no_vid.is_empty());
+
+    let (lim_res, _) = limusic::search(
+        &ProviderSearchQuery {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_sec: Some(180.0),
+            query_text: None,
+            youtube_video_id: Some("vid123".into()),
+            youtube_match_confidence: Some("unsure".into()),
+        },
+        5.0,
+        &http,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lim_res.len(), 1);
+    assert_eq!(lim_res[0].lyric_type, LyricType::Word);
+    assert!(!lim_res[0].likely_match);
+    assert!(lim_res[0]
+        .check_reasons
+        .iter()
+        .any(|r| r.contains("Unsure YouTube Music video ID match")));
+    assert_eq!(
+        lim_res[0].attribution.as_ref().unwrap().display_name,
+        "Limusic · A1, A2 (via Unison)"
+    );
+
+    let (lrc_res, _) = lrclib::search(
+        &ProviderSearchQuery {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_sec: Some(180.0),
+            query_text: None,
+            youtube_video_id: None,
+            youtube_match_confidence: None,
+        },
+        5.0,
+        &http,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lrc_res.len(), 1);
+    assert_eq!(lrc_res[0].lyric_type, LyricType::Synced);
+}
+
+#[test]
+fn test_redacted_logger_and_media_track_id_decoding() {
+    assert_eq!(crate::decode_media_track_id("/abc123def"), "abc123def");
+    assert_eq!(
+        crate::decode_media_track_id("/track%2Fabc123def"),
+        "abc123def"
+    );
+    assert_eq!(
+        crate::decode_media_track_id("track/abc%20123"),
+        "abc 123"
+    );
+
+    let sanitized = sanitize_log_message(
+        "Request failed Cookie: SAPISID=secretvalue123; SID=abc token=mysecret\nnext line",
+    );
+    assert!(!sanitized.contains("secretvalue123"));
+    assert!(!sanitized.contains("mysecret"));
+    assert!(!sanitized.contains('\n'));
+    assert!(sanitized.contains("[REDACTED]"));
+
+    let dir = make_temp_dir("le4-log");
+    let log_p = dir.join("app.log");
+    let bak_p = dir.join("app.log.1");
+    write_log_line_to_paths(&log_p, &bak_p, "INFO", "test", "hello=world api_key=xyz999");
+    let contents = fs::read_to_string(&log_p).unwrap();
+    assert!(contents.contains("[INFO] [test] hello=world api_key=[REDACTED]"));
+    assert!(!contents.contains("xyz999"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_boidu_unison_and_musixmatch_auth_offline() {
+    assert_eq!(
+        validate_boidu_base_url("http://localhost:8080/getLyrics/").as_deref(),
+        Some("http://localhost:8080")
+    );
+    assert_eq!(
+        validate_boidu_base_url("http://127.0.0.1:9000/").as_deref(),
+        Some("http://127.0.0.1:9000")
+    );
+    assert!(validate_boidu_base_url("ftp://bad.host").is_none());
+
+    // Musixmatch validation rejects <16 chars, whitespace/control chars, UpgradeOnly, and all-zero tokens
+    assert!(!is_valid_musixmatch_user_token("short123456789"));
+    assert!(!is_valid_musixmatch_user_token("validlength_with space123"));
+    assert!(!is_valid_musixmatch_user_token("validlength_with\nctrl123"));
+    assert!(!is_valid_musixmatch_user_token("UpgradeOnly_token_value"));
+    assert!(!is_valid_musixmatch_user_token("00000000000000000000"));
+    assert!(is_valid_musixmatch_user_token("240101abcde12345fghij67890"));
+
+    // WebView cookie & HTML extraction: prefers mxm-com-v1.0 over web-desktop-app-v1.0 and ignores -dev / -pp
+    let json_cookie = urlencoding::encode(r#"{"user_token":"mxm_real_token_1234567890"}"#).into_owned();
+    assert_eq!(
+        extract_musixmatch_token_from_cookies(&[CookiePair {
+            name: "mxm-com-v1.0".into(),
+            value: json_cookie,
+            domain: ".musixmatch.com".into(),
+        }])
+        .as_deref(),
+        Some("mxm_real_token_1234567890")
+    );
+    assert!(extract_musixmatch_token_from_cookies(&[CookiePair {
+        name: "musixmatchUserToken".into(),
+        value: "0000000000000000".into(),
+        domain: "www.musixmatch.com".into(),
+    }])
+    .is_none());
+
+    let multi_app_cookie = urlencoding::encode(
+        r#"{"tokens":{"mxm-com-v1.0-dev":"dev_token_should_ignore_12345","web-desktop-app-v1.0-pp":"pp_token_should_ignore_12345","web-desktop-app-v1.0":"web_desktop_tok_1234567890","mxm-com-v1.0":"mxm_com_preferred_1234567890"}}"#,
+    )
+    .into_owned();
+    let sess = extract_musixmatch_session_from_cookies(&[CookiePair {
+        name: "musixmatchUserToken".into(),
+        value: multi_app_cookie.clone(),
+        domain: ".musixmatch.com".into(),
+    }])
+    .unwrap();
+    assert_eq!(sess.app_id, "mxm-com-v1.0");
+    assert_eq!(sess.token, "mxm_com_preferred_1234567890");
+
+    let html_with_next_data = r#"
+        <html><head></head><body>
+        <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"pageProps":{"musixmatchUserToken":{"mxm-com-v1.0-dev":"dev_ignored_1234567890","web-desktop-app-v1.0":"fallback_web_tok_1234567890","mxm-com-v1.0-pp":"pp_ignored_1234567890"}}}}
+        </script>
+        </body></html>
+    "#;
+    let html_sess = extract_musixmatch_session_from_html(html_with_next_data).unwrap();
+    assert_eq!(html_sess.app_id, "web-desktop-app-v1.0");
+    assert_eq!(html_sess.token, "fallback_web_tok_1234567890");
+
+    // Manual raw token paste defaults to mxm-com-v1.0; cookie JSON prefers mxm-com-v1.0
+    let manual_raw = parse_musixmatch_manual_input("250101networktabtoken123456").unwrap();
+    assert_eq!(manual_raw.app_id, DEFAULT_MXM_APP_ID);
+    assert_eq!(manual_raw.token, "250101networktabtoken123456");
+    let manual_cookie =
+        parse_musixmatch_manual_input(&format!("Cookie: musixmatchUserToken={multi_app_cookie}"))
+            .unwrap();
+    assert_eq!(manual_cookie.app_id, "mxm-com-v1.0");
+    assert_eq!(manual_cookie.token, "mxm_com_preferred_1234567890");
+    assert!(parse_musixmatch_manual_input("raw_tok_with\nnewline_123456").is_err());
+
+    // NetEase MUSIC_U cookie normalization & strict rejection of non-MUSIC_U / CR/LF inputs
+    assert_eq!(
+        normalize_netease_music_u("Cookie: __csrf=abc; MUSIC_U=token_val_999; NMTID=xyz").unwrap(),
+        "token_val_999"
+    );
+    assert_eq!(
+        normalize_netease_music_u("token_raw_777").unwrap(),
+        "token_raw_777"
+    );
+    assert!(normalize_netease_music_u("NMTID=only_nmtid_cookie").is_err());
+    assert!(normalize_netease_music_u("MUSIC_U=; __csrf=123").is_err());
+    assert!(normalize_netease_music_u("token_val\r\nX-Inject: 1").is_err());
+    assert_eq!(
+        extract_netease_music_u_cookie(&[
+            CookiePair {
+                name: "NMTID".into(),
+                value: "ignored_nmtid".into(),
+                domain: ".music.163.com".into(),
+            },
+            CookiePair {
+                name: "MUSIC_U".into(),
+                value: "music_u_163".into(),
+                domain: ".163.com".into(),
+            },
+            CookiePair {
+                name: "MUSIC_U".into(),
+                value: "music_u_sub".into(),
+                domain: ".music.163.com".into(),
+            },
+        ])
+        .as_deref(),
+        Some("music_u_sub")
+    );
+
+    // Offline loopback server verifying Boidu, Unison fallback/503/429, and Musixmatch token.get
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().take(20).flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let req = String::from_utf8_lossy(&buf);
+            let first_line = req.lines().next().unwrap_or("");
+
+            let (status_line, extra_headers, body) = if first_line.contains("/getLyrics") {
+                if first_line.contains("keyless-miss") {
+                    ("HTTP/1.1 401 Unauthorized", "", r#"{"error":"API key required"}"#)
+                } else if first_line.contains("rate-limit") {
+                    ("HTTP/1.1 429 Too Many Requests", "Retry-After: 12\r\n", r#"{"error":"slow down"}"#)
+                } else if first_line.contains("bad-key")
+                    && req.to_ascii_lowercase().contains("x-api-key: wrongkey")
+                {
+                    ("HTTP/1.1 403 Forbidden", "", r#"{"error":"bad key"}"#)
+                } else {
+                    ("HTTP/1.1 200 OK", "", r#"{"lyrics":"[00:01.00]Boidu local hit"}"#)
+                }
+            } else if first_line.contains("/primary-fail/") {
+                ("HTTP/1.1 502 Bad Gateway", "", "bad gateway")
+            } else if first_line.contains("/fallback-ok/") {
+                (
+                    "HTTP/1.1 200 OK",
+                    "",
+                    r#"{"data":{"format":"lrc","lyrics":"[00:02.00]Unison fallback hit"}}"#,
+                )
+            } else if first_line.contains("/pending/") {
+                ("HTTP/1.1 503 Service Unavailable", "Retry-After: 4\r\n", r#"{"code":"LOOKUP_PENDING"}"#)
+            } else if first_line.contains("/unison-429/") {
+                ("HTTP/1.1 429 Too Many Requests", "Retry-After: 9\r\n", r#"{"error":"rate limit"}"#)
+            } else if first_line.contains("/mxm-zero") {
+                (
+                    "HTTP/1.1 200 OK",
+                    "",
+                    r#"{"message":{"header":{"status_code":200},"body":{"user_token":"000000000000000000"}}}"#,
+                )
+            } else if first_line.contains("/mxm-good") {
+                (
+                    "HTTP/1.1 200 OK",
+                    "",
+                    r#"{"message":{"header":{"status_code":200},"body":{"user_token":"250101validmxmtoken987654"}}}"#,
+                )
+            } else {
+                ("HTTP/1.1 404 Not Found", "", "")
+            };
+
+            let resp = format!(
+                "{status_line}\r\nConnection: close\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let empty_secrets = crate::persistence::ResolvedSecrets::default();
+    let make_q = |title: &str| ProviderSearchQuery {
+        title: title.to_string(),
+        artist: "Artist".to_string(),
+        album: None,
+        duration_sec: Some(180.0),
+        query_text: None,
+        youtube_video_id: None,
+        youtube_match_confidence: None,
+    };
+
+    // Boidu: 200 hit on custom base URL
+    let (hits, _) = boidu::search(&make_q("hit"), 5.0, Some(&base_url), &empty_secrets, &http)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].raw_lyrics.contains("Boidu local hit"));
+
+    // Boidu: keyless 401 -> clean cache miss (empty vec, Ok)
+    let (miss_hits, _) =
+        boidu::search(&make_q("keyless-miss"), 5.0, Some(&base_url), &empty_secrets, &http)
+            .await
+            .unwrap();
+    assert!(miss_hits.is_empty());
+
+    // Boidu: keyed 403 -> AuthRequired error
+    let keyed_secrets = crate::persistence::ResolvedSecrets {
+        boidu_api_key: Some("wrongkey".to_string()),
+        ..Default::default()
+    };
+    let (err_code, _) =
+        boidu::search(&make_q("bad-key"), 5.0, Some(&base_url), &keyed_secrets, &http)
+            .await
+            .unwrap_err();
+    assert_eq!(err_code, ProviderErrorCode::AuthRequired);
+
+    // Boidu: 429 -> RateLimited with Retry-After
+    let (rl_code, rl_msg) =
+        boidu::search(&make_q("rate-limit"), 5.0, Some(&base_url), &empty_secrets, &http)
+            .await
+            .unwrap_err();
+    assert_eq!(rl_code, ProviderErrorCode::RateLimited);
+    assert!(rl_msg.contains("12s"));
+
+    // Unison: primary 502 falls back to unison.boidu.dev endpoint and parses { data: { format, lyrics } }
+    let (u_hits, _) = unison::search_with_endpoints(
+        &make_q("ok"),
+        5.0,
+        &format!("{base_url}/primary-fail/lyrics"),
+        &format!("{base_url}/fallback-ok/lyrics"),
+        &http,
+    )
+    .await
+    .unwrap();
+    assert_eq!(u_hits.len(), 1);
+    assert!(u_hits[0].raw_lyrics.contains("Unison fallback hit"));
+
+    // Unison: 503 LOOKUP_PENDING -> RateLimited with Retry-After
+    let (pending_code, pending_msg) = unison::search_with_endpoints(
+        &make_q("pending"),
+        5.0,
+        &format!("{base_url}/pending/lyrics"),
+        &format!("{base_url}/fallback-ok/lyrics"),
+        &http,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(pending_code, ProviderErrorCode::RateLimited);
+    assert!(pending_msg.contains("LOOKUP_PENDING"));
+    assert!(pending_msg.contains("4s"));
+
+    // Unison: 429 parity -> RateLimited
+    let (u429_code, u429_msg) = unison::search_with_endpoints(
+        &make_q("ratelimit"),
+        5.0,
+        &format!("{base_url}/unison-429/lyrics"),
+        &format!("{base_url}/fallback-ok/lyrics"),
+        &http,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(u429_code, ProviderErrorCode::RateLimited);
+    assert!(u429_msg.contains("9s"));
+
+    // Anonymous apic-desktop token.get fetch path is deprecated/unsupported and does not hit network
+    let dir = make_temp_dir("le4-mxm-auth");
+    let app_state = Arc::new(AppState::initialize(dir.clone()));
+    let (fetched, eff_settings, err_msg) = fetch_and_save_musixmatch_token(&app_state).await;
+    assert!(!fetched);
+    assert!(!eff_settings.has_musixmatch_token);
+    let err_txt = err_msg.unwrap_or_default();
+    assert!(err_txt.contains("deprecated") || err_txt.contains("unsupported"));
+    assert!(err_txt.contains("Browser Sign-In"));
+
+    app_state
+        .secrets_store
+        .set_musixmatch_session("250101validmxmtoken987654", "mxm-com-v1.0")
+        .unwrap();
+    let resolved = app_state.secrets_store.get_resolved();
+    assert_eq!(
+        resolved.musixmatch_token.as_deref(),
+        Some("250101validmxmtoken987654")
+    );
+    assert_eq!(resolved.musixmatch_app_id.as_deref(), Some("mxm-com-v1.0"));
+    app_state
+        .secrets_store
+        .delete_secret(SecretKeyName::MusixmatchToken)
+        .unwrap();
+    assert!(app_state.secrets_store.get_resolved().musixmatch_app_id.is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_musixmatch_web_signing_decoy_and_search_offline() {
+    use base64::Engine as _;
+
+    // 1. Pure-Rust RFC 2104 HMAC-SHA256 & UTC YYYYMMDD determinism
+    let mac = hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog");
+    let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex,
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    );
+
+    assert_eq!(utc_yyyymmdd_from_unix_secs(0), "19700101");
+    assert_eq!(utc_yyyymmdd_from_unix_secs(1_704_067_200), "20240101");
+    assert_eq!(utc_yyyymmdd_from_unix_secs(1_709_164_800), "20240229");
+    assert_eq!(utc_yyyymmdd_from_unix_secs(1_709_251_200), "20240301");
+
+    let unsigned = "https://www.musixmatch.com/ws/1.1/track.search?format=json&q_track=Test+Song&app_id=mxm-com-v1.0&usertoken=tok_1234567890123456";
+    let signed1 = sign_musixmatch_url(unsigned, b"test-secret-key", "20261210").unwrap();
+    let signed2 = sign_musixmatch_url(
+        &format!("{unsigned}&signature=stale&signature_protocol=sha1"),
+        b"test-secret-key",
+        "20261210",
+    )
+    .unwrap();
+    assert_eq!(signed1, signed2);
+    assert!(signed1.contains("signature_protocol=sha256"));
+    let parsed_signed = url::Url::parse(&signed1).unwrap();
+    let sig_param = parsed_signed
+        .query_pairs()
+        .find(|(k, _)| k == "signature")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+    let expected_sig = base64::engine::general_purpose::STANDARD.encode(hmac_sha256(
+        b"test-secret-key",
+        format!("{unsigned}20261210").as_bytes(),
+    ));
+    assert_eq!(sig_param, expected_sig);
+
+    // 2. _app / JS bundle key & app_version extraction (reversed base64 + Buffer.from)
+    let key_v1 = "test-mxm-signing-key-v1";
+    let key_v2 = "test-mxm-signing-key-v2-rotated";
+    let rev_b64_v1: String = base64::engine::general_purpose::STANDARD
+        .encode(key_v1.as_bytes())
+        .chars()
+        .rev()
+        .collect();
+    let rev_b64_v2: String = base64::engine::general_purpose::STANDARD
+        .encode(key_v2.as_bytes())
+        .chars()
+        .rev()
+        .collect();
+    let make_chunk_js = |rev_b64: &str, ver: &str| {
+        format!(
+            r#"{{androidVersionCode:"2023050901",version:"{ver}"}};let u=i.Buffer.from("{rev_b64}".split("").reverse().join(""),"base64").toString();"#
+        )
+    };
+    let (ext_key, ext_ver) = extract_signing_bundle_from_js(
+        &make_chunk_js(&rev_b64_v1, "1.43.4"),
+        "https://s.mxmcdn.net/mxm-com/prod/1.43.4/_next/static/chunks/app-cfg.js",
+    )
+    .unwrap();
+    assert_eq!(ext_key, key_v1.as_bytes());
+    assert_eq!(ext_ver, "1.43.4");
+
+    // 3. Decoy track guard unit checks
+    let q_other = ProviderSearchQuery {
+        title: "Lady in Black".to_string(),
+        artist: "Uriah Heep".to_string(),
+        album: None,
+        duration_sec: Some(284.0),
+        query_text: None,
+        youtube_video_id: None,
+        youtube_match_confidence: None,
+    };
+    assert!(musixmatch::is_decoy_track_response(
+        Some(226_291_677),
+        "NOKIA",
+        "Drake",
+        &q_other
+    ));
+    assert!(musixmatch::is_decoy_track_response(
+        Some(999_999),
+        "NOKIA",
+        "Drake",
+        &q_other
+    ));
+
+    // 4. Full offline loopback flow: bundle fetch, signed headers, decoy rejection, 10s duration + synced preference,
+    //    non-fatal richsync 403, plain fallback, and 401 single key-refresh retry.
+    let key_phase = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let key_phase_srv = Arc::clone(&key_phase);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let fixed_date = "20261210";
+        for mut s in listener.incoming().take(32).flatten() {
+            let mut buf = [0u8; 8192];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let req_lower = req.to_ascii_lowercase();
+            let phase = key_phase_srv.load(std::sync::atomic::Ordering::SeqCst);
+
+            let (status_line, content_type, body) = if path == "/" {
+                (
+                    "HTTP/1.1 200 OK",
+                    "text/html; charset=utf-8",
+                    r#"<html><head><script src="/prod/1.43.4/_next/static/chunks/app-cfg.js"></script></head></html>"#.to_string(),
+                )
+            } else if path.contains("app-cfg.js") {
+                let b64 = if phase == 1 {
+                    &rev_b64_v1
+                } else {
+                    &rev_b64_v2
+                };
+                (
+                    "HTTP/1.1 200 OK",
+                    "application/javascript",
+                    make_chunk_js(b64, if phase == 1 { "1.43.4" } else { "1.43.5" }),
+                )
+            } else if path.starts_with("/ws/1.1/") {
+                assert!(
+                    req_lower.contains("referer: https://www.musixmatch.com/"),
+                    "missing Referer header in request: {req}"
+                );
+                assert!(
+                    req_lower.contains("x-mxm-app-version:"),
+                    "missing x-mxm-app-version header in request: {req}"
+                );
+                let full_req_url = format!("http://127.0.0.1:{port}{path}");
+                let parsed_url = url::Url::parse(&full_req_url).unwrap();
+                let got_sig = parsed_url
+                    .query_pairs()
+                    .find(|(k, _)| k == "signature")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                let got_proto = parsed_url
+                    .query_pairs()
+                    .find(|(k, _)| k == "signature_protocol")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                assert_eq!(got_proto, "sha256");
+
+                let active_key = if phase == 1 {
+                    key_v1.as_bytes()
+                } else {
+                    key_v2.as_bytes()
+                };
+                let expected_signed =
+                    sign_musixmatch_url(&full_req_url, active_key, fixed_date).unwrap();
+                let expected_sig = url::Url::parse(&expected_signed)
+                    .unwrap()
+                    .query_pairs()
+                    .find(|(k, _)| k == "signature")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap();
+
+                if got_sig != expected_sig {
+                    (
+                        "HTTP/1.1 401 Unauthorized",
+                        "application/json",
+                        r#"{"message":{"header":{"status_code":401}}}"#.to_string(),
+                    )
+                } else if path.contains("track.search") {
+                    if path.contains("Decoy") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            "application/json",
+                            r#"{"message":{"header":{"status_code":200},"body":{"track_list":[{"track":{"track_id":226291677,"track_name":"NOKIA","artist_name":"Drake","track_length":210,"has_subtitles":1,"has_lyrics":1}}]}}}"#.to_string(),
+                        )
+                    } else if path.contains("PlainOnly") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            "application/json",
+                            r#"{"message":{"header":{"status_code":200},"body":{"track_list":[{"track":{"track_id":3002,"commontrack_id":4002,"track_name":"PlainOnly Track","artist_name":"Test Artist","track_length":180,"has_subtitles":0,"has_lyrics":1}}]}}}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            "application/json",
+                            r#"{"message":{"header":{"status_code":200},"body":{"track_list":[
+                                {"track":{"track_id":226291677,"track_name":"NOKIA","artist_name":"Drake","track_length":180,"has_subtitles":1}},
+                                {"track":{"track_id":1001,"commontrack_id":2001,"track_name":"Synced Hit","artist_name":"Test Artist","track_length":205,"has_subtitles":1,"has_richsync":0,"has_lyrics":1}},
+                                {"track":{"track_id":1002,"commontrack_id":2002,"track_name":"Synced Hit","artist_name":"Test Artist","track_length":180,"has_subtitles":0,"has_lyrics":1}},
+                                {"track":{"track_id":1003,"commontrack_id":2003,"track_name":"Synced Hit","artist_name":"Test Artist","track_length":188,"has_subtitles":1,"has_richsync":1,"has_lyrics":1}}
+                            ]}}}"#.to_string(),
+                        )
+                    }
+                } else if path.contains("track.richsync.get") {
+                    (
+                        "HTTP/1.1 403 Forbidden",
+                        "application/json",
+                        r#"{"message":{"header":{"status_code":403}}}"#.to_string(),
+                    )
+                } else if path.contains("track.subtitles.get") {
+                    assert!(path.contains("track_id=1003"));
+                    (
+                        "HTTP/1.1 200 OK",
+                        "application/json",
+                        r#"{"message":{"header":{"status_code":200},"body":{"subtitle_list":[{"subtitle":{"subtitle_body":"[00:05.00]Synced line one\n[00:10.00]Synced line two"}}]}}}"#.to_string(),
+                    )
+                } else if path.contains("track.lyrics.get") {
+                    assert!(path.contains("track_id=3002"));
+                    (
+                        "HTTP/1.1 200 OK",
+                        "application/json",
+                        r#"{"message":{"header":{"status_code":200},"body":{"lyrics":{"lyrics_body":"Plain line one\nPlain line two"}}}}"#.to_string(),
+                    )
+                } else {
+                    ("HTTP/1.1 404 Not Found", "application/json", "{}".to_string())
+                }
+            } else {
+                ("HTTP/1.1 404 Not Found", "text/plain", String::new())
+            };
+
+            let resp = format!(
+                "{status_line}\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let ws_base = format!("{origin}/ws/1.1");
+    clear_signing_cache_for_origin(&origin).await;
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let secrets = crate::persistence::ResolvedSecrets {
+        musixmatch_token: Some("250101validmxmtoken987654".to_string()),
+        musixmatch_app_id: Some("mxm-com-v1.0".to_string()),
+        ..Default::default()
+    };
+
+    // Case A: Decoy-only response returns AuthRequired error without emitting bogus lyrics
+    let decoy_q = ProviderSearchQuery {
+        title: "Decoy Song".to_string(),
+        artist: "Real Artist".to_string(),
+        album: None,
+        duration_sec: Some(180.0),
+        query_text: None,
+        youtube_video_id: None,
+        youtube_match_confidence: None,
+    };
+    let (decoy_err, decoy_msg) = musixmatch::search_with_urls(
+        &decoy_q,
+        5.0,
+        &secrets,
+        &http,
+        &origin,
+        &ws_base,
+        Some("20261210"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(decoy_err, ProviderErrorCode::AuthRequired);
+    assert!(decoy_msg.contains("NOKIA") || decoy_msg.contains("226291677"));
+
+    // Case B: Ranked synced subtitle hit (+8s duration passes ~10s tolerance; richsync 403 is non-fatal)
+    let sync_q = ProviderSearchQuery {
+        title: "Synced Hit".to_string(),
+        artist: "Test Artist".to_string(),
+        album: None,
+        duration_sec: Some(180.0),
+        query_text: None,
+        youtube_video_id: None,
+        youtube_match_confidence: None,
+    };
+    let (sync_hits, inst) = musixmatch::search_with_urls(
+        &sync_q,
+        5.0,
+        &secrets,
+        &http,
+        &origin,
+        &ws_base,
+        Some("20261210"),
+    )
+    .await
+    .unwrap();
+    assert!(!inst);
+    assert_eq!(sync_hits.len(), 1);
+    assert_eq!(sync_hits[0].id, "musixmatch-sync:1003");
+    assert_eq!(sync_hits[0].lyric_type, LyricType::Synced);
+    assert!(sync_hits[0].raw_lyrics.contains("Synced line one"));
+
+    // Case C: Plain lyrics fallback via track.lyrics.get
+    let plain_q = ProviderSearchQuery {
+        title: "PlainOnly Track".to_string(),
+        artist: "Test Artist".to_string(),
+        album: None,
+        duration_sec: Some(180.0),
+        query_text: None,
+        youtube_video_id: None,
+        youtube_match_confidence: None,
+    };
+    let (plain_hits, _) = musixmatch::search_with_urls(
+        &plain_q,
+        5.0,
+        &secrets,
+        &http,
+        &origin,
+        &ws_base,
+        Some("20261210"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plain_hits.len(), 1);
+    assert_eq!(plain_hits[0].id, "musixmatch-plain:3002");
+    assert_eq!(plain_hits[0].lyric_type, LyricType::Plain);
+    assert!(plain_hits[0].raw_lyrics.contains("Plain line two"));
+
+    // Case D: Key rotation causes 401 -> refreshes key once from JS bundle and succeeds on retry
+    key_phase.store(2, std::sync::atomic::Ordering::SeqCst);
+    let (rot_hits, _) = musixmatch::search_with_urls(
+        &plain_q,
+        5.0,
+        &secrets,
+        &http,
+        &origin,
+        &ws_base,
+        Some("20261210"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rot_hits.len(), 1);
+
+    // Expired >6h cache re-fetches cleanly on next request
+    seed_expired_signing_cache_for_test(
+        &origin,
+        key_v1.as_bytes(),
+        "1.43.4",
+        std::time::Duration::from_secs(6 * 3600 + 60),
+    )
+    .await;
+    let (ttl_hits, _) = musixmatch::search_with_urls(
+        &plain_q,
+        5.0,
+        &secrets,
+        &http,
+        &origin,
+        &ws_base,
+        Some("20261210"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ttl_hits.len(), 1);
+}
+
+#[test]
+fn test_webview_popup_url_scheme_policy() {
+    let https_oauth = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc").unwrap();
+    let http_url = url::Url::parse("http://example.com/login").unwrap();
+    let file_url = url::Url::parse("file:///C:/Windows/win.ini").unwrap();
+    let js_url = url::Url::parse("javascript:alert(1)").unwrap();
+    let blank_url = url::Url::parse("about:blank").unwrap();
+
+    assert!(should_allow_popup_url(&https_oauth));
+    assert!(!should_allow_popup_url(&http_url));
+    assert!(!should_allow_popup_url(&file_url));
+    assert!(!should_allow_popup_url(&js_url));
+    assert!(!should_allow_popup_url(&blank_url));
+}
+
+// ---------------------------------------------------------------------------
+// Provider diagnostics: offline loopback harness
+// ---------------------------------------------------------------------------
+
+static PROVIDER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes every test that mutates provider endpoint env overrides and removes them again,
+/// so parallel Rust test threads never observe another test's loopback URLs.
+struct ProviderTestEnv {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    keys: Vec<String>,
+}
+
+impl ProviderTestEnv {
+    fn new() -> Self {
+        let guard = PROVIDER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self {
+            _guard: guard,
+            keys: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        std::env::set_var(key, value);
+        self.keys.push(key.to_string());
+    }
+}
+
+impl Drop for ProviderTestEnv {
+    fn drop(&mut self) {
+        for key in &self.keys {
+            std::env::remove_var(key);
+        }
+    }
+}
+
+struct LoopbackServer {
+    base_url: String,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl LoopbackServer {
+    fn requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn hits(&self) -> usize {
+        self.requests().len()
+    }
+
+    fn request_lines(&self, path_needle: &str) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .filter(|req| req.lines().next().unwrap_or("").contains(path_needle))
+            .collect()
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= header_end + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+fn spawn_loopback<F>(max_requests: usize, responder: F) -> LoopbackServer
+where
+    F: Fn(&str) -> (u16, String) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(max_requests) {
+            let Ok(mut socket) = stream else {
+                continue;
+            };
+            let request = read_http_request(&mut socket);
+            if request.is_empty() {
+                continue;
+            }
+            recorded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request.clone());
+
+            let (status, body) = responder(&request);
+            let reason = match status {
+                200 => "OK",
+                401 => "Unauthorized",
+                404 => "Not Found",
+                429 => "Too Many Requests",
+                500 => "Internal Server Error",
+                503 => "Service Unavailable",
+                _ => "Status",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes());
+            let _ = socket.flush();
+        }
+    });
+
+    LoopbackServer {
+        base_url: format!("http://127.0.0.1:{port}"),
+        requests,
+    }
+}
+
+fn reserve_closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+fn offline_query(title: &str, artist: &str, duration_sec: Option<f64>) -> ProviderSearchQuery {
+    ProviderSearchQuery {
+        title: title.to_string(),
+        artist: artist.to_string(),
+        album: None,
+        duration_sec,
+        query_text: None,
+        youtube_video_id: None,
+        youtube_match_confidence: None,
+    }
+}
+
+fn build_krc1_payload(krc_text: &str) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(krc_text.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+    const KRC_XOR_KEY: [u8; 16] = [
+        0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e,
+        0x69,
+    ];
+    let mut out = b"krc1".to_vec();
+    for (i, byte) in compressed.iter().enumerate() {
+        out.push(byte ^ KRC_XOR_KEY[i & 15]);
+    }
+    out
+}
+
+fn kugou_download_json(content_bytes: &[u8], contenttype: u32) -> String {
+    format!(
+        r#"{{"content":"{}","contenttype":{contenttype}}}"#,
+        base64::engine::general_purpose::STANDARD.encode(content_bytes)
+    )
+}
+
+const KUGOU_LANGUAGE_BLOCK: &str = r#"{"content":[{"type":1,"lyricContent":[["Hola"],["Linea dos"]]},{"type":0,"lyricContent":[["hii"],[""]]}]}"#;
+
+fn kugou_krc_text_with_language() -> String {
+    format!(
+        "[1000,500]<0,200,0>Hi\n[5000,500]Plain line\n[language:{}]",
+        base64::engine::general_purpose::STANDARD.encode(KUGOU_LANGUAGE_BLOCK)
+    )
+}
+
+fn layer_raw_lyrics<'a>(
+    candidate: &'a crate::types::ProviderSearchCandidate,
+    layer_id: &str,
+) -> Option<&'a str> {
+    candidate
+        .layers
+        .as_ref()?
+        .iter()
+        .find(|layer| layer.id == layer_id)
+        .map(|layer| layer.raw_lyrics.as_str())
+}
+
+#[tokio::test]
+async fn test_qqmusic_connect_failure_fast_fails_without_fallback_requests() {
+    let mut env = ProviderTestEnv::new();
+    let dead_port = reserve_closed_port();
+    let fallback = spawn_loopback(8, |_req| (200, "{}".to_string()));
+
+    env.set(
+        "LRC_EMBEDDER_TEST_QQMUSIC_URL",
+        &format!("http://127.0.0.1:{dead_port}/cgi-bin/musicu.fcg"),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_QQMUSIC_FALLBACK_URL",
+        &format!("{}/cgi-bin/musicu.fcg", fallback.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_QQMUSIC_SMARTBOX_URL",
+        &format!("{}/soso/fcgi-bin/smartbox_new.fcg", fallback.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_QQMUSIC_PLAY_SONG_URL",
+        &format!("{}/soso/fcgi-bin/fcg_play_single_song.fcg", fallback.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_QQMUSIC_LYRIC_URL",
+        &format!("{}/lyric/fcgi-bin/fcg_query_lyric_new.fcg", fallback.base_url),
+    );
+
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let result = qqmusic::search(
+        &offline_query("Set Fire to the Rain", "Adele", Some(242.0)),
+        5.0,
+        &http,
+    )
+    .await;
+
+    let (code, _message) = result.expect_err("a connect failure must surface as an error, not 0 hits");
+    assert!(
+        matches!(code, ProviderErrorCode::Network | ProviderErrorCode::Timeout),
+        "unexpected error code: {code:?}"
+    );
+    assert_eq!(
+        fallback.hits(),
+        0,
+        "secondary QQ Music endpoints must never be contacted after a connect failure"
+    );
+}
+
+#[tokio::test]
+async fn test_netease_connect_failure_fast_fails_without_fallback_requests() {
+    let mut env = ProviderTestEnv::new();
+    let dead_port = reserve_closed_port();
+    let fallback = spawn_loopback(8, |_req| (200, "{}".to_string()));
+
+    env.set(
+        "LRC_EMBEDDER_TEST_NETEASE_SEARCH_URL",
+        &format!("http://127.0.0.1:{dead_port}/eapi/cloudsearch/pc"),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_NETEASE_LYRIC_URL",
+        &format!("http://127.0.0.1:{dead_port}/eapi/song/lyric/v1"),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_NETEASE_FALLBACK_SEARCH_URL",
+        &format!("{}/api/search/get", fallback.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_NETEASE_FALLBACK_LYRIC_URL",
+        &format!("{}/api/song/lyric", fallback.base_url),
+    );
+
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let result = netease::search(
+        &offline_query("Set Fire to the Rain", "Adele", Some(242.0)),
+        5.0,
+        &ResolvedSecrets::default(),
+        &http,
+    )
+    .await;
+
+    let (code, _message) = result.expect_err("a connect failure must surface as an error");
+    assert!(
+        matches!(code, ProviderErrorCode::Network | ProviderErrorCode::Timeout),
+        "unexpected error code: {code:?}"
+    );
+    assert_eq!(
+        fallback.hits(),
+        0,
+        "music.163.com fallbacks must never be contacted after a connect failure"
+    );
+}
+
+#[tokio::test]
+async fn test_lyricsplus_mirror_failover_album_retry_and_kpoe_parsing() {
+    let mut env = ProviderTestEnv::new();
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+
+    const KPOE_WORD_BODY: &str = r#"{"metadata":{"title":"Set Fire to the Rain","artist":"Adele","totalDuration":"4:02.000"},"lyrics":[{"time":1000,"text":"Hello","syllabus":[{"text":"Hel","time":1000},{"text":"lo","time":1200}],"transliteration":{"text":"Hello"}},{"time":5000,"text":"你好","syllabus":[{"text":"你","time":5000},{"text":"好","time":5400}],"transliteration":{"syllabus":[{"text":"ni","time":5000},{"text":"hao","time":5400}]}}]}"#;
+
+    // 1. Mirror failover: first mirror 500s, second mirror serves the word-timed KPOE payload.
+    let failing = spawn_loopback(6, |_req| (500, r#"{"error":"boom"}"#.to_string()));
+    let good = spawn_loopback(6, |_req| (200, KPOE_WORD_BODY.to_string()));
+    env.set(
+        "LRC_EMBEDDER_TEST_LYRICSPLUS_URL",
+        &format!("{},{}", failing.base_url, good.base_url),
+    );
+
+    let (candidates, _) = lyricsplus::search(
+        &offline_query("Set Fire to the Rain", "Adele", Some(242.0)),
+        5.0,
+        &http,
+    )
+    .await
+    .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(failing.hits(), 1);
+    assert_eq!(good.hits(), 1);
+
+    let cand = &candidates[0];
+    assert_eq!(cand.lyric_type, LyricType::Word);
+    assert!((cand.duration_sec.unwrap() - 242.0).abs() < 0.01);
+
+    let roma = layer_raw_lyrics(cand, "romanization").expect("romanization layer");
+    assert!(
+        roma.contains("[00:05.00]<00:05.00>ni<00:05.40>hao"),
+        "KPOE syllabus transliteration must be kept: {roma}"
+    );
+    assert!(
+        !roma.contains("Hello"),
+        "transliteration echoing the original line must be dropped: {roma}"
+    );
+
+    // 2. JSON 404 with album retries album-less against the same responding mirror only.
+    let mirror404 = spawn_loopback(6, |req| {
+        if req.contains("album=") {
+            (404, r#"{"error":"not found"}"#.to_string())
+        } else {
+            (200, KPOE_WORD_BODY.to_string())
+        }
+    });
+    let untouched = spawn_loopback(6, |_req| (200, KPOE_WORD_BODY.to_string()));
+    env.set(
+        "LRC_EMBEDDER_TEST_LYRICSPLUS_URL",
+        &format!("{},{}", mirror404.base_url, untouched.base_url),
+    );
+
+    let mut album_query = offline_query("Set Fire to the Rain", "Adele", Some(242.0));
+    album_query.album = Some("21".to_string());
+    let (album_candidates, _) = lyricsplus::search(&album_query, 5.0, &http).await.unwrap();
+    assert_eq!(album_candidates.len(), 1);
+    assert_eq!(mirror404.hits(), 2, "album-less retry must reuse the same mirror");
+    assert_eq!(untouched.hits(), 0, "no other mirror may be contacted after a JSON 404");
+
+    // 3. Numeric totalDuration (milliseconds) parses to seconds.
+    let numeric = spawn_loopback(4, |_req| {
+        (
+            200,
+            r#"{"metadata":{"title":"Set Fire to the Rain","artist":"Adele","totalDuration":242000},"lyrics":[{"time":1000,"text":"Hello"}]}"#
+                .to_string(),
+        )
+    });
+    env.set("LRC_EMBEDDER_TEST_LYRICSPLUS_URL", &numeric.base_url);
+    let (numeric_candidates, _) = lyricsplus::search(
+        &offline_query("Set Fire to the Rain", "Adele", None),
+        5.0,
+        &http,
+    )
+    .await
+    .unwrap();
+    assert_eq!(numeric_candidates.len(), 1);
+    assert!((numeric_candidates[0].duration_sec.unwrap() - 242.0).abs() < 0.01);
+    assert_eq!(numeric_candidates[0].lyric_type, LyricType::Synced);
+}
+
+#[tokio::test]
+async fn test_kugou_keyword_two_pass_language_and_fallbacks() {
+    let mut env = ProviderTestEnv::new();
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let query = offline_query("Set Fire to the Rain", "Adele", Some(242.0));
+
+    // 1. Keyword formatting + encrypted KRC download with a language block.
+    let krc_text = kugou_krc_text_with_language();
+    let krc_payload = build_krc1_payload(&krc_text);
+    let primary = spawn_loopback(8, move |req| {
+        let line = req.lines().next().unwrap_or("");
+        if line.contains("/download") {
+            (200, kugou_download_json(&krc_payload, 1))
+        } else {
+            (
+                200,
+                r#"{"candidates":[{"id":"387628790","accesskey":"AK1","song":"Set Fire to the Rain","singer":"Adele","duration":242000}]}"#
+                    .to_string(),
+            )
+        }
+    });
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_SEARCH_URL",
+        &format!("{}/search", primary.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_DOWNLOAD_URL",
+        &format!("{}/download", primary.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_COMPLEXSEARCH_URL",
+        &format!("{}/complexsearch", primary.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_KRCS_URL",
+        &format!("{}/krcs", primary.base_url),
+    );
+
+    let (candidates, _) = kugou::search(&query, 5.0, &http).await.unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].lyric_type, LyricType::Word);
+
+    let search_requests = primary.request_lines("/search?");
+    assert_eq!(search_requests.len(), 1, "no duration-less retry when hits exist");
+    assert!(
+        search_requests[0].contains("keyword=Adele%20-%20Set%20Fire%20to%20the%20Rain"),
+        "keyword must be \"Artist - Title\": {}",
+        search_requests[0]
+    );
+    assert!(search_requests[0].contains("duration=242000"));
+
+    let translation =
+        layer_raw_lyrics(&candidates[0], "translation").expect("translation layer");
+    assert!(
+        translation.contains("[00:01.00]Hola") && translation.contains("[00:05.00]Linea dos"),
+        "translation rows must inherit real line timestamps: {translation}"
+    );
+
+    // 2. Two-pass parser: plain-text rows still feed line_times, empty romanization rows are skipped.
+    let (primary_raw, trans_raw, roma_raw, line_times) =
+        kugou::parse_kugou_krc_text(&krc_text);
+    assert_eq!(line_times, vec![1000, 5000]);
+    assert!(primary_raw.contains("[00:01.00]<00:01.00>Hi"));
+    assert!(primary_raw.contains("[00:05.00]Plain line"));
+    assert!(trans_raw.unwrap().contains("[00:05.00]Linea dos"));
+    let roma_raw = roma_raw.unwrap();
+    assert!(roma_raw.contains("[00:01.00]hii"));
+    assert!(!roma_raw.contains("[00:05.00]"), "empty romanization rows must be skipped");
+
+    // 3. contenttype == 2 plain payload with fmt=lrc fallback after an empty fmt=krc body.
+    let lrc_server = spawn_loopback(8, |req| {
+        let line = req.lines().next().unwrap_or("");
+        if line.contains("fmt=krc") {
+            (200, r#"{"content":"","contenttype":2}"#.to_string())
+        } else if line.contains("fmt=lrc") {
+            (
+                200,
+                kugou_download_json(b"[00:01.00]Lrc line\n[00:05.00]Second lrc line", 2),
+            )
+        } else {
+            (
+                200,
+                r#"{"candidates":[{"id":"42","accesskey":"AK2","song":"Set Fire to the Rain","singer":"Adele","duration":242000}]}"#
+                    .to_string(),
+            )
+        }
+    });
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_SEARCH_URL",
+        &format!("{}/search", lrc_server.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_DOWNLOAD_URL",
+        &format!("{}/download", lrc_server.base_url),
+    );
+
+    let (lrc_candidates, _) = kugou::search(&query, 5.0, &http).await.unwrap();
+    assert_eq!(lrc_candidates.len(), 1);
+    assert_eq!(lrc_candidates[0].lyric_type, LyricType::Synced);
+    assert!(lrc_candidates[0].raw_lyrics.contains("[00:01.00]Lrc line"));
+    assert_eq!(lrc_server.request_lines("fmt=krc").len(), 1);
+    assert_eq!(lrc_server.request_lines("fmt=lrc").len(), 1);
+
+    // 4. Empty keyword search -> duration-less retry -> signed complexsearch -> FileHash -> krcs.
+    let krc_payload_two = build_krc1_payload(&krc_text);
+    let fallback_server = spawn_loopback(16, move |req| {
+        let line = req.lines().next().unwrap_or("");
+        if line.contains("/complexsearch") {
+            (
+                200,
+                r#"{"data":{"lists":[{"FileHash":"HASH1","SongName":"Set Fire to the Rain","SingerName":"Adele","Duration":242000}]}}"#
+                    .to_string(),
+            )
+        } else if line.contains("/krcs") {
+            (
+                200,
+                r#"{"candidates":[{"id":"387628790","accesskey":"AK1","song":"Set Fire to the Rain","singer":"Adele","duration":242000}]}"#
+                    .to_string(),
+            )
+        } else if line.contains("/download") {
+            (200, kugou_download_json(&krc_payload_two, 1))
+        } else {
+            (200, r#"{"candidates":[]}"#.to_string())
+        }
+    });
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_SEARCH_URL",
+        &format!("{}/search", fallback_server.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_DOWNLOAD_URL",
+        &format!("{}/download", fallback_server.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_COMPLEXSEARCH_URL",
+        &format!("{}/complexsearch", fallback_server.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_KRCS_URL",
+        &format!("{}/krcs", fallback_server.base_url),
+    );
+
+    let (fallback_candidates, _) = kugou::search(&query, 5.0, &http).await.unwrap();
+    assert_eq!(fallback_candidates.len(), 1);
+    assert_eq!(fallback_candidates[0].lyric_type, LyricType::Word);
+    assert_eq!(
+        fallback_server.request_lines("/search?").len(),
+        2,
+        "duration-less retry must run once before the complexsearch fallback"
+    );
+    assert_eq!(fallback_server.request_lines("/complexsearch").len(), 1);
+    assert_eq!(fallback_server.request_lines("/krcs").len(), 1);
+    assert!(fallback_server
+        .request_lines("/complexsearch")[0]
+        .contains("signature="));
+}
+
+#[tokio::test]
+async fn test_ytmusic_browse_id_android_synced_and_web_remix_fallback() {
+    let mut env = ProviderTestEnv::new();
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let secrets = ResolvedSecrets::default();
+
+    const NEXT_JSON: &str = r#"{"contents":{"tabs":[{"tabRenderer":{"title":"Lyrics","endpoint":{"browseEndpoint":{"browseId":"MPLYt_IRSjexVmMMl-5"}}}}]}}"#;
+    const ANDROID_TIMED_JSON: &str = r#"{"contents":{"elementRenderer":{"newElement":{"type":{"componentType":{"model":{"timedLyricsData":[{"cueRange":{"startTimeMilliseconds":"1000"},"lyricLine":"First"},{"cueRange":{"startTimeMilliseconds":5000},"lyricLine":"Second"}]}}}}}}}"#;
+    const WEB_PLAIN_JSON: &str = r#"{"contents":{"sectionListRenderer":{"contents":[{"musicDescriptionShelfRenderer":{"description":{"runs":[{"text":"Plain "},{"text":"lyrics here"}]}}}]}}}"#;
+
+    // browseId detection: MPLY prefix wins, plain-string and runs-based titles both work.
+    let next_val: serde_json::Value = serde_json::from_str(NEXT_JSON).unwrap();
+    assert_eq!(
+        ytmusic_innertube::find_lyrics_browse_id(&next_val).as_deref(),
+        Some("MPLYt_IRSjexVmMMl-5")
+    );
+    let runs_val = serde_json::json!({
+        "tabRenderer": {
+            "title": { "runs": [{ "text": "Lyrics" }] },
+            "endpoint": { "browseEndpoint": { "browseId": "MPLYruns0001" } }
+        }
+    });
+    assert_eq!(
+        ytmusic_innertube::find_lyrics_browse_id(&runs_val).as_deref(),
+        Some("MPLYruns0001")
+    );
+
+    let mut query = offline_query("Set Fire to the Rain", "Adele", Some(242.0));
+    query.youtube_video_id = Some("a2giXO6eyuI".to_string());
+
+    // 1. ANDROID_MUSIC timed lyrics (string + integer milliseconds) -> Synced, no WEB_REMIX browse.
+    let synced_server = spawn_loopback(12, |req| {
+        let line = req.lines().next().unwrap_or("");
+        if line.contains("/youtubei/v1/next") {
+            (200, NEXT_JSON.to_string())
+        } else if req.contains("ANDROID_MUSIC") {
+            (200, ANDROID_TIMED_JSON.to_string())
+        } else {
+            (200, WEB_PLAIN_JSON.to_string())
+        }
+    });
+    env.set("LRC_EMBEDDER_TEST_YTMUSIC_URL", &synced_server.base_url);
+
+    let (synced_candidates, _) = ytmusic_innertube::search_lyrics(&query, 5.0, &secrets, &http)
+        .await
+        .unwrap();
+    assert_eq!(synced_candidates.len(), 1);
+    assert_eq!(synced_candidates[0].lyric_type, LyricType::Synced);
+    assert!(synced_candidates[0].raw_lyrics.contains("[00:01.00]First"));
+    assert!(synced_candidates[0].raw_lyrics.contains("[00:05.00]Second"));
+
+    let browse_requests = synced_server.request_lines("/youtubei/v1/browse");
+    assert_eq!(browse_requests.len(), 1);
+    assert!(browse_requests[0].contains("ANDROID_MUSIC"));
+
+    // 2. ANDROID_MUSIC LOGIN_REQUIRED -> WEB_REMIX plain fallback concatenating every run.
+    let login_server = spawn_loopback(12, |req| {
+        let line = req.lines().next().unwrap_or("");
+        if line.contains("/youtubei/v1/next") {
+            (200, NEXT_JSON.to_string())
+        } else if req.contains("ANDROID_MUSIC") {
+            (
+                200,
+                r#"{"error":{"code":401,"message":"Unauthorized","status":"LOGIN_REQUIRED"}}"#
+                    .to_string(),
+            )
+        } else {
+            (200, WEB_PLAIN_JSON.to_string())
+        }
+    });
+    env.set("LRC_EMBEDDER_TEST_YTMUSIC_URL", &login_server.base_url);
+
+    let (plain_candidates, _) = ytmusic_innertube::search_lyrics(&query, 5.0, &secrets, &http)
+        .await
+        .unwrap();
+    assert_eq!(plain_candidates.len(), 1);
+    assert_eq!(plain_candidates[0].lyric_type, LyricType::Plain);
+    assert!(plain_candidates[0].raw_lyrics.contains("Plain lyrics here"));
+    assert_eq!(login_server.request_lines("/youtubei/v1/browse").len(), 2);
+
+    // 3. Video search uses the raw "==" params, a full browser UA, and propagates errors.
+    let search_server = spawn_loopback(6, |_req| {
+        (
+            200,
+            r#"{"contents":{"musicShelfRenderer":{"contents":[{"musicResponsiveListItemRenderer":{"playlistItemData":{"videoId":"a2giXO6eyuI"},"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Set Fire to the Rain"}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Adele"},{"text":" • "},{"text":"4:02"}]}}}]}}]}}}"#
+                .to_string(),
+        )
+    });
+    env.set("LRC_EMBEDDER_TEST_YTMUSIC_URL", &search_server.base_url);
+
+    let (video_candidates, _) =
+        ytmusic_innertube::search_videos(&offline_query("Set Fire to the Rain", "Adele", None), 5.0, &secrets, &http)
+            .await
+            .unwrap();
+    assert_eq!(video_candidates.len(), 1);
+    assert_eq!(video_candidates[0].video_id.as_deref(), Some("a2giXO6eyuI"));
+    let search_request = search_server.requests()[0].clone();
+    assert!(
+        search_request.contains("\"params\":\"EgWKAQIIAWoKEAMQBBAJEAoQBQ==\""),
+        "search params must stay raw: {search_request}"
+    );
+    assert!(
+        search_request
+            .to_ascii_lowercase()
+            .contains("user-agent: mozilla/5.0 (windows nt 10.0"),
+        "a full browser User-Agent must be sent"
+    );
+
+    let dead_port = reserve_closed_port();
+    env.set(
+        "LRC_EMBEDDER_TEST_YTMUSIC_URL",
+        &format!("http://127.0.0.1:{dead_port}"),
+    );
+    let err = ytmusic_innertube::search_videos(
+        &offline_query("Set Fire to the Rain", "Adele", None),
+        5.0,
+        &secrets,
+        &http,
+    )
+    .await
+    .expect_err("video search transport failures must propagate");
+    assert!(matches!(
+        err.0,
+        ProviderErrorCode::Network | ProviderErrorCode::Timeout
+    ));
+}
+
+#[tokio::test]
+async fn test_orchestrator_suppression_neutral_skip_and_query_safety() {
+    let mut env = ProviderTestEnv::new();
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let query = offline_query("Set Fire to the Rain", "Adele", Some(242.0));
+
+    // 1. YtmusicSearch stays suppressed in normal runs even when enabled in saved settings.
+    let kugou_payload = build_krc1_payload("[1000,500]<0,200,0>Hi");
+    let kugou_server = spawn_loopback(8, move |req| {
+        let line = req.lines().next().unwrap_or("");
+        if line.contains("/download") {
+            (200, kugou_download_json(&kugou_payload, 1))
+        } else {
+            (
+                200,
+                r#"{"candidates":[{"id":"387628790","accesskey":"AK1","song":"Set Fire to the Rain","singer":"Adele","duration":242000}]}"#
+                    .to_string(),
+            )
+        }
+    });
+    let ytm_server = spawn_loopback(8, |_req| (200, "{}".to_string()));
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_SEARCH_URL",
+        &format!("{}/search", kugou_server.base_url),
+    );
+    env.set(
+        "LRC_EMBEDDER_TEST_KUGOU_DOWNLOAD_URL",
+        &format!("{}/download", kugou_server.base_url),
+    );
+    env.set("LRC_EMBEDDER_TEST_YTMUSIC_URL", &ytm_server.base_url);
+
+    let mut settings = create_default_settings();
+    settings.providers = vec![
+        ProviderConfig {
+            id: ProviderId::YtmusicSearch,
+            enabled: true,
+            priority: 1,
+        },
+        ProviderConfig {
+            id: ProviderId::Kugou,
+            enabled: true,
+            priority: 2,
+        },
+    ];
+    let tolerance = settings.duration_tolerance_sec;
+
+    let cache_dir = make_temp_dir("orchestrator-cache");
+    let cache = LyricsSearchCache::new(&cache_dir);
+    let response = search_track_with_priority(
+        OrchestratorConfig {
+            track_id: "track-1".to_string(),
+            file_path: None,
+            query: query.clone(),
+            settings: settings.clone(),
+            secrets: ResolvedSecrets::default(),
+            bypass_cache: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            hold_synced_for_word: false,
+            blocked_fingerprints: HashSet::new(),
+            only_providers: None,
+        },
+        &cache,
+        &http,
+        |_| {},
+    )
+    .await;
+
+    assert!(
+        response
+            .results
+            .iter()
+            .all(|r| r.provider != ProviderId::YtmusicSearch),
+        "ytmusic-search must not be dispatched in normal runs"
+    );
+    assert_eq!(ytm_server.hits(), 0);
+    assert!(!response.merged_candidates.is_empty());
+    assert!(response
+        .merged_candidates
+        .iter()
+        .all(|c| c.provider != ProviderId::YtmusicSearch && c.lyric_type != LyricType::Empty));
+
+    // 2. Unauthenticated Musixmatch short-circuits before dispatch and before any cache write.
+    let mut mxm_settings = create_default_settings();
+    mxm_settings.providers = vec![ProviderConfig {
+        id: ProviderId::Musixmatch,
+        enabled: true,
+        priority: 1,
+    }];
+    let mxm_cache = LyricsSearchCache::new(&make_temp_dir("orchestrator-mxm"));
+    let mxm_response = search_track_with_priority(
+        OrchestratorConfig {
+            track_id: "track-2".to_string(),
+            file_path: None,
+            query: query.clone(),
+            settings: mxm_settings.clone(),
+            secrets: ResolvedSecrets::default(),
+            bypass_cache: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            hold_synced_for_word: false,
+            blocked_fingerprints: HashSet::new(),
+            only_providers: None,
+        },
+        &mxm_cache,
+        &http,
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(mxm_response.results.len(), 1);
+    let mxm = &mxm_response.results[0];
+    assert!(mxm.ok);
+    assert!(mxm.candidates.is_empty());
+    assert_eq!(mxm.skipped_reason.as_deref(), Some("token_required"));
+    assert!(mxm.error_code.is_none());
+    let mxm_key = build_search_cache_key(
+        ProviderId::Musixmatch,
+        &query,
+        mxm_settings.duration_tolerance_sec,
+        false,
+    );
+    assert!(mxm_cache.get(&mxm_key).is_none(), "skipped states must never be cached");
+
+    // 3. Explicit single-provider retry still reports AuthRequired.
+    let explicit = run_single_provider(
+        ProviderId::Musixmatch,
+        &query,
+        &mxm_settings,
+        &ResolvedSecrets::default(),
+        &http,
+        &mxm_cache,
+        true,
+    )
+    .await;
+    assert!(!explicit.ok);
+    assert_eq!(explicit.error_code, Some(ProviderErrorCode::AuthRequired));
+    assert!(explicit.skipped_reason.is_none());
+    assert!(mxm_cache.get(&mxm_key).is_none(), "errors must never be cached");
+
+    // 4. "<title> by <artist>" normalization never splits titles that merely contain " by ".
+    let mut by_query = offline_query("Stand by Me", "Ben E. King", Some(180.0));
+    assert!(strip_known_artist_suffix(&by_query).is_none());
+    by_query.query_text = Some("Stand by Me by Ben E. King".to_string());
+    let stripped = strip_known_artist_suffix(&by_query).expect("known artist suffix must split");
+    assert_eq!(stripped.query_text.as_deref(), Some("Stand by Me"));
+
+    by_query.query_text = Some("Side by Side".to_string());
+    assert!(strip_known_artist_suffix(&by_query).is_none());
+    by_query.query_text = Some("Piece by Piece".to_string());
+    assert!(strip_known_artist_suffix(&by_query).is_none());
+
+    let (split_title, split_artist) =
+        split_trailing_by_artist("Stand by Me by Ben E. King").expect("right split");
+    assert_eq!(split_title, "Stand by Me");
+    assert_eq!(split_artist, "Ben E. King");
+
+    // 5. Cache keys carry the v2 token so stale 0-candidate entries cannot be reused.
+    let key = build_search_cache_key(ProviderId::Kugou, &query, tolerance, false);
+    assert!(key.starts_with("[\"v2\","), "cache key must start with v2: {key}");
+}
