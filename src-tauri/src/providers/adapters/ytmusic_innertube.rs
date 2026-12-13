@@ -298,28 +298,36 @@ pub fn find_lyrics_browse_id(val: &Value) -> Option<String> {
     find_mply_browse_id(val).or_else(|| find_titled_lyrics_browse_id(val))
 }
 
+/// Converts `timedLyricsData` entries to LRC lines. Blank gap lines can arrive without a
+/// `cueRange` and are dropped; a line with words but no time makes the whole set untimed,
+/// so no words are lost or given an invented time.
+fn timed_lines(entries: &[Value]) -> Option<String> {
+    let mut lines = Vec::new();
+    for entry in entries {
+        let Some(text) = entry["lyricLine"].as_str().map(str::trim) else {
+            continue;
+        };
+        let start = &entry["cueRange"]["startTimeMilliseconds"];
+        let start = start
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| start.as_i64());
+        match start {
+            Some(ms) => lines.push(format!("{}{}", format_lrc_timestamp(ms), text)),
+            None if text.chars().any(char::is_alphanumeric) => return None,
+            None => {}
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 pub fn find_timed_lyrics(val: &Value) -> Option<String> {
     match val {
-        Value::Object(map) => {
-            if let Some(arr) = map.get("timedLyricsData").and_then(Value::as_array) {
-                let lines: Vec<String> = arr
-                    .iter()
-                    .filter_map(|item| {
-                        let txt = item["lyricLine"].as_str()?.trim();
-                        let start = item["cueRange"]["startTimeMilliseconds"]
-                            .as_str()
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .or_else(|| item["cueRange"]["startTimeMilliseconds"].as_i64())
-                            .unwrap_or(0);
-                        Some(format!("{}{}", format_lrc_timestamp(start), txt))
-                    })
-                    .collect();
-                if !lines.is_empty() {
-                    return Some(lines.join("\n"));
-                }
-            }
-            map.values().find_map(find_timed_lyrics)
-        }
+        Value::Object(map) => map
+            .get("timedLyricsData")
+            .and_then(Value::as_array)
+            .and_then(|entries| timed_lines(entries))
+            .or_else(|| map.values().find_map(find_timed_lyrics)),
         Value::Array(arr) => arr.iter().find_map(find_timed_lyrics),
         _ => None,
     }
@@ -413,9 +421,12 @@ pub async fn search_lyrics(
         };
 
         let mut synced_raw: Option<String> = None;
+        // Sent without the sign-in cookies on purpose: the mobile client rejects a browser
+        // session with HTTP 400, which left only the untimed web lyrics.
+        let anonymous = ResolvedSecrets::default();
         let mut android_auth_buf = String::new();
         let android_headers =
-            innertube_headers_with_ua(secrets, &mut android_auth_buf, YTM_ANDROID_UA);
+            innertube_headers_with_ua(&anonymous, &mut android_auth_buf, YTM_ANDROID_UA);
         let android_body = json!({
             "context": android_music_context(),
             "browseId": browse_id
@@ -424,15 +435,21 @@ pub async fn search_lyrics(
             .post_json_checked(&ytm_browse_url(), &android_body, &android_headers, 8_000)
             .await
         {
-            Ok(val) => {
-                if innertube_error(&val).is_none() {
-                    synced_raw = find_timed_lyrics(&val).filter(|t| !t.trim().is_empty());
-                }
-            }
+            Ok(val) => match innertube_error(&val) {
+                None => synced_raw = find_timed_lyrics(&val).filter(|t| !t.trim().is_empty()),
+                Some(reason) => crate::logging::warn(
+                    "ytmusic",
+                    &format!("Timed lyrics refused ({reason}); using untimed lyrics"),
+                ),
+            },
             Err(e) => {
                 if e.is_transport_failure() {
                     return Err(map_http_err(e));
                 }
+                crate::logging::warn(
+                    "ytmusic",
+                    &format!("Timed lyrics request failed ({}); using untimed lyrics", e.message),
+                );
             }
         }
 

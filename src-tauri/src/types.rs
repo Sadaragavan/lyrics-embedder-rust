@@ -300,6 +300,9 @@ pub struct ProviderSearchCandidate {
     pub likely_match: bool,
     pub check_reasons: Vec<String>,
     pub sources: Vec<ProviderId>,
+    /// Ids of every result shown as this one because it is identical to it, itself included.
+    #[serde(default)]
+    pub merged_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<CandidateLayerColumn>>,
     pub duration_diff_sec: Option<f64>,

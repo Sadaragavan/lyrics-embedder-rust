@@ -58,28 +58,15 @@ pub fn default_priority_order() -> Vec<PriorityEntry> {
         .collect()
 }
 
-/// Drops unsupported or repeated rows, adds missing ones, and keeps each Limusic row ahead of
-/// every other row of the same format.
+/// Drops unsupported or repeated rows and adds missing ones at the end.
 fn normalize_priority_order(order: &[PriorityEntry]) -> Vec<PriorityEntry> {
     let mut seen = HashSet::new();
-    let mut rows: Vec<PriorityEntry> = order
+    order
         .iter()
         .chain(default_priority_order().iter())
         .copied()
-        .filter(|e| e.provider != ProviderId::Limusic)
         .filter(|e| provider_has_format(e.provider, e.format) && seen.insert(*e))
-        .collect();
-    for format in PRIORITY_FORMATS {
-        let at = rows.iter().position(|e| e.format == format).unwrap_or(rows.len());
-        rows.insert(
-            at,
-            PriorityEntry {
-                provider: ProviderId::Limusic,
-                format,
-            },
-        );
-    }
-    rows
+        .collect()
 }
 
 pub const DEFAULT_BOIDU_BASE_URL: &str = "https://api.betterlyrics.org";
@@ -221,10 +208,12 @@ pub fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
     settings.priority_order = normalize_priority_order(&settings.priority_order);
     for p in &mut normalized_providers {
         match p.id {
-            // Limusic is always on; Musixmatch stays off until it works again.
-            ProviderId::Limusic => p.enabled = true,
+            // Musixmatch stays off until it works again.
             ProviderId::Musixmatch => p.enabled = false,
-            ProviderId::Netease | ProviderId::Qqmusic if outdated => p.enabled = true,
+            // Switched on once when upgrading; the user's choice is kept from then on.
+            ProviderId::Limusic | ProviderId::Netease | ProviderId::Qqmusic if outdated => {
+                p.enabled = true
+            }
             _ => {}
         }
     }

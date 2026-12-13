@@ -25,7 +25,7 @@ pub fn build_search_cache_key(
     has_secret: bool,
 ) -> String {
     serde_json::json!([
-        "v3",
+        "v4",
         provider.as_str(),
         query.title.trim().to_lowercase(),
         query.artist.trim().to_lowercase(),

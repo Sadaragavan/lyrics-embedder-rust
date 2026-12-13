@@ -244,7 +244,7 @@ pub fn build_evaluated_candidate(
         .unwrap_or(check_reasons.is_empty());
 
     ProviderSearchCandidate {
-        id: draft.id,
+        id: draft.id.clone(),
         provider: draft.provider,
         title: draft.title,
         artist: draft.artist,
@@ -259,6 +259,7 @@ pub fn build_evaluated_candidate(
         likely_match,
         check_reasons,
         sources: vec![draft.provider],
+        merged_ids: vec![draft.id],
         layers: draft.layers,
         duration_diff_sec: duration_diff,
         title_similarity: title_sim,
@@ -301,6 +302,32 @@ fn priority_rank(ranks: &PriorityRanks, candidate: &ProviderSearchCandidate) -> 
         .unwrap_or(10_000 + (LyricType::Word as u32 - format as u32))
 }
 
+/// Results count as the same only when their words, timing and extra layers all match, so
+/// a version with different timing or an added translation stays visible on its own.
+fn duplicate_key(cand: &ProviderSearchCandidate) -> String {
+    let layers = cand.layers.as_deref().unwrap_or_default();
+    if cand.raw_lyrics.trim().is_empty() && layers.is_empty() {
+        return format!("id:{}", cand.id);
+    }
+    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut key = format!("{}", cand.lyric_type as u8);
+    for line in &cand.document.lines {
+        key.push('\n');
+        if let Some(ms) = line.time_ms {
+            key.push_str(&(ms / 10).to_string());
+        }
+        for text in &line.texts {
+            key.push('\t');
+            key.push_str(&collapse(text));
+        }
+    }
+    for column in layers {
+        key.push('\u{1f}');
+        key.push_str(&collapse(&column.raw_lyrics));
+    }
+    key
+}
+
 pub fn deduplicate_and_sort_candidates(
     candidates: Vec<ProviderSearchCandidate>,
     ranks: &PriorityRanks,
@@ -309,31 +336,27 @@ pub fn deduplicate_and_sort_candidates(
         std::collections::HashMap::new();
 
     for cand in candidates {
-        let key = if cand.raw_lyrics.trim().is_empty() && cand.layers.as_ref().is_none_or(|l| l.is_empty()) {
-            format!("id:{}", cand.id)
-        } else {
-            let norm_lines: String = cand
-                .document
-                .lines
-                .iter()
-                .filter_map(|l| l.texts.first().map(|t| normalize_for_match(t)))
-                .collect::<Vec<_>>()
-                .join("|");
-            format!("{}:{}", cand.lyric_type as u8, norm_lines)
-        };
+        let key = duplicate_key(&cand);
 
         if let Some(existing) = seen.get_mut(&key) {
             if !existing.sources.contains(&cand.provider) {
                 existing.sources.push(cand.provider);
+            }
+            for id in &cand.merged_ids {
+                if !existing.merged_ids.contains(id) {
+                    existing.merged_ids.push(id.clone());
+                }
             }
             let cand_prio = priority_rank(ranks, &cand);
             let ex_prio = priority_rank(ranks, existing);
             if cand.likely_match && !existing.likely_match
                 || (cand.likely_match == existing.likely_match && cand_prio < ex_prio)
             {
-                let sources = existing.sources.clone();
+                let sources = std::mem::take(&mut existing.sources);
+                let merged_ids = std::mem::take(&mut existing.merged_ids);
                 *existing = cand;
                 existing.sources = sources;
+                existing.merged_ids = merged_ids;
             }
         } else {
             seen.insert(key, cand);

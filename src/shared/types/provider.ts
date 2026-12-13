@@ -57,6 +57,8 @@ export interface ProviderSearchCandidate {
   likelyMatch: boolean;
   checkReasons: string[];
   sources: ProviderId[];
+  /** Ids of every result shown as this card because it is identical, itself included. */
+  mergedIds?: string[];
   layers?: CandidateLayerColumn[];
   durationDiffSec: number | null;
   titleSimilarity: number;

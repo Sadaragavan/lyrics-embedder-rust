@@ -2137,6 +2137,57 @@ async fn test_ytmusic_browse_id_android_synced_and_web_remix_fallback() {
 }
 
 #[tokio::test]
+async fn test_ytmusic_timed_lyrics_are_requested_without_sign_in_cookies() {
+    let mut env = ProviderTestEnv::new();
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let secrets = ResolvedSecrets {
+        yt_music_cookies: Some("SAPISID=abc123; SID=def456".to_string()),
+        ..ResolvedSecrets::default()
+    };
+    // Refuses a signed-in mobile request with HTTP 400, as YouTube Music is reported to.
+    let server = spawn_loopback(8, |req| {
+        let line = req.lines().next().unwrap_or("");
+        let signed_in = req.to_ascii_lowercase().contains("\ncookie:");
+        if line.contains("/youtubei/v1/next") {
+            (
+                200,
+                r#"{"tab":{"title":"Lyrics","endpoint":{"browseEndpoint":{"browseId":"MPLYt_x"}}}}"#
+                    .to_string(),
+            )
+        } else if req.contains("ANDROID_MUSIC") && signed_in {
+            (400, r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#.to_string())
+        } else {
+            (
+                200,
+                r#"{"timedLyricsData":[{"cueRange":{"startTimeMilliseconds":"1000"},"lyricLine":"First"},{"lyricLine":"\u266a"},{"cueRange":{"startTimeMilliseconds":"5000"},"lyricLine":"Second"}]}"#
+                    .to_string(),
+            )
+        }
+    });
+    env.set("LRC_EMBEDDER_TEST_YTMUSIC_URL", &server.base_url);
+    let mut query = offline_query("Set Fire to the Rain", "Adele", Some(242.0));
+    query.youtube_video_id = Some("a2giXO6eyuI".to_string());
+
+    let (candidates, _) = ytmusic_innertube::search_lyrics(&query, 5.0, &secrets, &http)
+        .await
+        .unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].lyric_type, LyricType::Synced);
+    // The untimed gap line is dropped rather than being placed at 00:00.
+    assert_eq!(candidates[0].raw_lyrics, "[00:01.00]First\n[00:05.00]Second");
+
+    // Words without a time are never given an invented one.
+    let partly_timed = serde_json::json!({
+        "timedLyricsData": [
+            { "cueRange": { "startTimeMilliseconds": "1000" }, "lyricLine": "First" },
+            { "lyricLine": "No time for this one" }
+        ]
+    });
+    assert_eq!(ytmusic_innertube::find_timed_lyrics(&partly_timed), None);
+}
+
+#[tokio::test]
 async fn test_orchestrator_suppression_neutral_skip_and_query_safety() {
     let mut env = ProviderTestEnv::new();
     let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
@@ -2291,9 +2342,9 @@ async fn test_orchestrator_suppression_neutral_skip_and_query_safety() {
     assert_eq!(split_title, "Stand by Me");
     assert_eq!(split_artist, "Ben E. King");
 
-    // 5. Cache keys carry the v3 token so stale 0-candidate entries cannot be reused.
+    // 5. Cache keys carry the v4 token so stale 0-candidate entries cannot be reused.
     let key = build_search_cache_key(ProviderId::Kugou, &query, tolerance, false);
-    assert!(key.starts_with("[\"v3\","), "cache key must start with v3: {key}");
+    assert!(key.starts_with("[\"v4\","), "cache key must start with v4: {key}");
 }
 
 // ---------------------------------------------------------------------------
@@ -2467,12 +2518,12 @@ fn test_query_variants_are_deduped_and_bounded() {
         .iter()
         .all(|v| v.query_text.as_deref() == Some("Stand by Me")));
 
-    // `artist_text` is part of the v3 cache key, including the difference between unset and empty.
+    // `artist_text` is part of the v4 cache key, including the difference between unset and empty.
     let base = offline_query("Song", "Artist", None);
     let mut empty_artist = base.clone();
     empty_artist.artist_text = Some(String::new());
     let key = |q: &ProviderSearchQuery| build_search_cache_key(ProviderId::Kugou, q, 5.0, false);
-    assert!(key(&base).starts_with("[\"v3\","));
+    assert!(key(&base).starts_with("[\"v4\","));
     assert_ne!(key(&base), key(&empty_artist));
 }
 
@@ -2894,20 +2945,20 @@ fn test_old_settings_get_new_priority_list_once() {
     assert_eq!(loaded.priority_order, default_priority_order());
     assert_eq!(loaded.providers[0].id, ProviderId::Limusic);
 
-    // A source switched off later stays off; Limusic and Musixmatch are fixed.
+    // A source switched off later stays off, Limusic included; only Musixmatch is fixed.
     for p in &mut loaded.providers {
         p.enabled = matches!(p.id, ProviderId::Musixmatch);
     }
     store.save(loaded).unwrap();
     let again = store.load();
     assert!(!enabled(&again, ProviderId::Netease));
-    assert!(enabled(&again, ProviderId::Limusic));
+    assert!(!enabled(&again, ProviderId::Limusic));
     assert!(!enabled(&again, ProviderId::Musixmatch));
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn test_priority_rows_mix_formats_and_keep_limusic_ahead() {
+fn test_priority_rows_mix_formats_and_keep_the_saved_order() {
     let row = |provider, format| PriorityEntry { provider, format };
     let mut settings = create_default_settings();
     settings.priority_order = vec![
@@ -2922,12 +2973,14 @@ fn test_priority_rows_mix_formats_and_keep_limusic_ahead() {
     assert_eq!(
         order[..4],
         [
-            row(ProviderId::Limusic, LyricType::Synced),
             row(ProviderId::Lrclib, LyricType::Synced),
-            row(ProviderId::Limusic, LyricType::Word),
             row(ProviderId::Kugou, LyricType::Word),
-        ]
+            row(ProviderId::Limusic, LyricType::Synced),
+            row(ProviderId::Limusic, LyricType::Word),
+        ],
+        "Limusic is not pinned; unsupported and repeated rows are dropped, missing ones appended"
     );
+    assert_eq!(default_priority_order()[0], row(ProviderId::Limusic, LyricType::Word));
 
     let query = offline_query("Song", "Artist", Some(200.0));
     let synced = evaluated("s", ProviderId::Lrclib, "Song", Some(200.0), "[00:01.00]a", &query);
@@ -2947,6 +3000,37 @@ fn test_priority_rows_mix_formats_and_keep_limusic_ahead() {
     .into();
     let sorted = deduplicate_and_sort_candidates(vec![word, synced], &ranks);
     assert_eq!(sorted[0].id, "s", "a synced row may outrank a word-by-word row");
+}
+
+#[test]
+fn test_only_identical_results_are_folded_together() {
+    let query = offline_query("Song", "Artist", Some(200.0));
+    let make = |id: &str, provider, raw: &str| {
+        evaluated(id, provider, "Song", Some(200.0), raw, &query)
+    };
+    let base = "[00:01.00]Hello\n[00:05.00]World";
+    let sorted = deduplicate_and_sort_candidates(
+        vec![
+            make("first", ProviderId::Kugou, base),
+            make("copy", ProviderId::Kugou, base),
+            make("elsewhere", ProviderId::Lrclib, base),
+            make("retimed", ProviderId::Kugou, "[00:02.00]Hello\n[00:05.00]World"),
+            make("translated", ProviderId::Kugou, "[00:01.00]Hello\n[00:01.00]Bonjour\n[00:05.00]World"),
+        ],
+        &Default::default(),
+    );
+
+    assert_eq!(sorted.len(), 3, "a different time or an added line is not a duplicate");
+    let folded = sorted.iter().find(|c| c.id == "first").unwrap();
+    assert_eq!(folded.merged_ids, ["first", "copy", "elsewhere"]);
+    assert_eq!(folded.sources, [ProviderId::Kugou, ProviderId::Lrclib]);
+
+    // Merging the same results again, as a retry does, must not count them twice.
+    let mut again = sorted.clone();
+    again.push(make("copy", ProviderId::Kugou, base));
+    let again = deduplicate_and_sort_candidates(again, &Default::default());
+    let folded = again.iter().find(|c| c.id == "first").unwrap();
+    assert_eq!(folded.merged_ids, ["first", "copy", "elsewhere"]);
 }
 
 #[test]
