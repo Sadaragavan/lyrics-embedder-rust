@@ -433,4 +433,119 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
     expect(drawer.textContent).toContain('Letra extra');
     expect(drawer.textContent).toContain('Cleared on save');
   });
+
+  async function searchWith(cands: ProviderSearchCandidate[]) {
+    setTestElectronApi(
+      createMockElectronApi({
+        searchLyrics: vi.fn(async (req) => ({
+          trackId: req.trackId,
+          requestId: req.requestId,
+          results: [{ provider: 'lrclib' as const, ok: true, candidates: cands, elapsedMs: 5 }],
+          mergedCandidates: cands,
+          localSidecar: null,
+        })),
+      }),
+    );
+    const track = makeTrack();
+    libraryStore.setState((s) => ({ ...s, tracks: [track], selectedTrackId: track.id }));
+    const user = userEvent.setup();
+    const view = render(<DiscoveryWorkspace track={track} />);
+    await user.click(screen.getByTestId('search-lyrics-btn'));
+    await screen.findByTestId(`candidate-card-${cands[0]!.id}`);
+    return { user, track, view };
+  }
+
+  it('filters candidates without overwriting the pick, and restores it when cleared', async () => {
+    const synced = makeCandidate({ id: 'c-synced' });
+    const plain = makeCandidate({ id: 'c-plain', lyricType: 'plain' });
+    const { user, track } = await searchWith([synced, plain]);
+    const picked = () => searchStore.getState().byTrackId[track.id]?.selectedCandidateId;
+
+    await user.click(screen.getByTestId('candidate-card-c-plain'));
+    const synPlus = screen.getByRole('button', { name: 'Synced+' });
+    await user.click(synPlus);
+    expect(synPlus.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('candidate-card-c-plain')).toBeNull();
+    expect(picked()).toBe('c-plain');
+
+    await user.click(screen.getByRole('button', { name: 'Any type' }));
+    expect(screen.getByTestId('candidate-card-c-plain').className).toContain('--accent');
+    expect(picked()).toBe('c-plain');
+  });
+
+  it('shows a distinct empty state for filters and resets them', async () => {
+    const { user } = await searchWith([makeCandidate({ id: 'c-only' })]);
+
+    await user.click(screen.getByRole('button', { name: 'Word' }));
+    expect(screen.getByText('No candidates match the active filters')).toBeTruthy();
+    expect(screen.getByRole('group', { name: 'Candidate filters' })).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: 'Reset filters' }));
+    expect(screen.getByTestId('candidate-card-c-only')).toBeTruthy();
+  });
+
+  it('resets filters when the track changes', async () => {
+    const { user, track, view } = await searchWith([makeCandidate({ id: 'c-only' })]);
+    await user.click(screen.getByRole('button', { name: 'Word' }));
+
+    view.rerender(<DiscoveryWorkspace track={makeTrack({ id: 'other-track' })} />);
+    view.rerender(<DiscoveryWorkspace track={track} />);
+
+    expect(screen.getByTestId('candidate-card-c-only')).toBeTruthy();
+  });
+
+  it('toggles providers from their chips and keeps Retry separate', async () => {
+    const retryProviderSearch = vi.fn();
+    const api = createMockElectronApi({
+      retryProviderSearch,
+      searchLyrics: vi.fn(async (req) => ({
+        trackId: req.trackId,
+        requestId: req.requestId,
+        results: [{ provider: 'lrclib' as const, ok: false, candidates: [], elapsedMs: 5 }],
+        mergedCandidates: [],
+        localSidecar: null,
+      })),
+    });
+    setTestElectronApi(api);
+    setSettingsSnapshot({
+      ...makeRendererDefaultSettings(),
+      providers: [
+        { id: 'lrclib', enabled: true, priority: 1 },
+        { id: 'limusic', enabled: false, priority: 2 },
+        { id: 'ytmusic-search', enabled: false, priority: 3 },
+      ],
+    });
+    const user = userEvent.setup();
+    render(<DiscoveryWorkspace track={makeTrack()} />);
+
+    expect(screen.queryByTestId('provider-chip-ytmusic-search')).toBeNull();
+    const disabledChip = screen.getByTestId('provider-chip-limusic');
+    expect(disabledChip.getAttribute('title')).toBe('disabled — click to enable');
+    expect(disabledChip.textContent).toContain('disabled');
+    expect(
+      screen.getByRole('button', { name: 'Enable limusic' }).getAttribute('aria-pressed'),
+    ).toBe('false');
+
+    await user.click(screen.getByTestId('search-lyrics-btn'));
+    const retry = await screen.findByRole('button', { name: 'Retry lrclib' });
+    const toggle = screen.getByRole('button', { name: 'Disable lrclib' });
+    expect(toggle.contains(retry)).toBe(false);
+    await user.click(retry);
+    expect(api.updateSettings).not.toHaveBeenCalled();
+    expect(retryProviderSearch).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'Disable lrclib' }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'Enable lrclib' }).getAttribute('aria-pressed'),
+      ).toBe('false');
+    });
+    expect(uiStore.getState().settings.providers.map((p) => p.id)).toEqual([
+      'lrclib',
+      'limusic',
+      'ytmusic-search',
+    ]);
+    expect(screen.queryByRole('button', { name: 'Retry lrclib' })).toBeNull();
+    expect(api.searchLyrics).toHaveBeenCalledTimes(1);
+  });
 });

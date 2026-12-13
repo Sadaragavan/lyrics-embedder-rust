@@ -1,14 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::lyrics::deduplicate_and_sort_candidates;
+use crate::lyrics::{clean_search_title, deduplicate_and_sort_candidates, split_artist_credits};
 use crate::persistence::ResolvedSecrets;
 use crate::types::{
     AppSettings, LocalSidecarCandidate, LyricType, ProviderErrorCode, ProviderId,
-    ProviderSearchCandidate, ProviderSearchQuery, ProviderSearchResult, SearchLyricsResponse,
+    ProviderSearchCandidate, ProviderSearchQuery, ProviderSearchResult,
+    RetryProviderSearchResponse, SearchLyricsResponse,
 };
 
 use super::adapters;
@@ -24,7 +25,7 @@ pub struct OrchestratorConfig {
     pub bypass_cache: bool,
     pub cancel_flag: Arc<AtomicBool>,
     pub hold_synced_for_word: bool,
-    pub blocked_fingerprints: std::collections::HashSet<String>,
+    pub blocked_fingerprints: HashSet<String>,
     pub only_providers: Option<Vec<ProviderId>>,
 }
 
@@ -254,6 +255,166 @@ pub async fn run_single_provider(
     .await
 }
 
+const MAX_QUERY_VARIANTS: usize = 4;
+
+/// The search keywords an adapter derives from a query: (title, artist).
+fn search_keywords(query: &ProviderSearchQuery) -> (String, String) {
+    (
+        query.query_text.as_deref().unwrap_or(&query.title).trim().to_string(),
+        query.artist_text.as_deref().unwrap_or(&query.artist).trim().to_string(),
+    )
+}
+
+/// Progressively looser rewrites of the search keywords, deduplicated against the original query
+/// and each other. `title` and `artist` are never changed, so scoring stays strict.
+pub fn query_variants(query: &ProviderSearchQuery) -> Vec<ProviderSearchQuery> {
+    let (title, artist) = search_keywords(query);
+    let cleaned = clean_search_title(&title);
+    let first_credit = split_artist_credits(&artist)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+
+    let rewrite = |text: &str, artist_text: Option<&str>| {
+        let mut next = query.clone();
+        next.query_text = Some(text.to_string());
+        if let Some(artist_text) = artist_text {
+            next.artist_text = Some(artist_text.to_string());
+        }
+        next
+    };
+    let proposals = [
+        strip_known_artist_suffix(query),
+        Some(rewrite(&cleaned, None)),
+        Some(rewrite(&cleaned, Some(&first_credit))),
+        Some(rewrite(&title, Some(&first_credit))),
+        Some(rewrite(&cleaned, Some(""))),
+    ];
+
+    let mut seen = vec![search_keywords(query)];
+    let mut variants = Vec::new();
+    for next in proposals.into_iter().flatten() {
+        let keywords = search_keywords(&next);
+        if keywords.0.is_empty() || seen.contains(&keywords) {
+            continue;
+        }
+        seen.push(keywords);
+        variants.push(next);
+        if variants.len() == MAX_QUERY_VARIANTS {
+            break;
+        }
+    }
+    variants
+}
+
+/// What actually reaches a provider from a query, so identical requests are not repeated.
+/// Unison and Boidu ignore `artist_text`; Limusic ignores both overrides.
+fn request_identity(id: ProviderId, query: &ProviderSearchQuery) -> (String, String) {
+    let (title, artist) = search_keywords(query);
+    match id {
+        ProviderId::Unison | ProviderId::Boidu => (title, query.artist.trim().to_string()),
+        ProviderId::Limusic => (query.title.clone(), query.artist.clone()),
+        _ => (title, artist),
+    }
+}
+
+fn retain_unblocked(result: &mut ProviderSearchResult, blocked: &HashSet<String>) {
+    if !blocked.is_empty() {
+        result.candidates.retain(|c| {
+            c.raw_lyrics.trim().is_empty()
+                || !blocked.contains(&crate::lyrics::compute_lyric_fingerprint(&c.raw_lyrics))
+        });
+    }
+}
+
+/// Retries providers that answered "no results" with looser keywords. Providers that failed or
+/// were skipped are never retried. Returns `false` when canceled.
+async fn run_variant_passes<F>(
+    cfg: &OrchestratorConfig,
+    results: &mut [ProviderSearchResult],
+    cache: &LyricsSearchCache,
+    http: &ProviderHttpClient,
+    on_provider_result: &F,
+) -> bool
+where
+    F: Fn(ProviderSearchResult) + Send + Sync,
+{
+    // Batch already has what it wants once a likely word-timed match exists.
+    if cfg.hold_synced_for_word
+        && results
+            .iter()
+            .flat_map(|r| &r.candidates)
+            .any(|c| c.likely_match && c.lyric_type == LyricType::Word)
+    {
+        return true;
+    }
+
+    let variants = query_variants(&cfg.query);
+    for result in results.iter_mut() {
+        if !(result.ok && result.candidates.is_empty() && result.skipped_reason.is_none()) {
+            continue;
+        }
+        let id = result.provider;
+        let mut sent = vec![request_identity(id, &cfg.query)];
+        for variant in &variants {
+            if cfg.cancel_flag.load(Ordering::SeqCst) {
+                return false;
+            }
+            let identity = request_identity(id, variant);
+            if sent.contains(&identity) {
+                continue;
+            }
+            sent.push(identity);
+
+            let mut next = run_provider(
+                id,
+                variant,
+                &cfg.settings,
+                &cfg.secrets,
+                http,
+                cache,
+                cfg.bypass_cache,
+                cfg.only_providers.is_none(),
+            )
+            .await;
+            // A failure or skip ends this provider's loop and keeps its first answer.
+            if !next.ok || next.skipped_reason.is_some() {
+                break;
+            }
+            retain_unblocked(&mut next, &cfg.blocked_fingerprints);
+            if !next.candidates.is_empty() {
+                on_provider_result(next.clone());
+                *result = next;
+                break;
+            }
+        }
+    }
+    !cfg.cancel_flag.load(Ordering::SeqCst)
+}
+
+/// Re-ranks a single-provider retry together with the candidates already on screen, applying the
+/// removed-lyrics blacklist to both.
+pub fn merge_retry_result(
+    mut result: ProviderSearchResult,
+    mut existing: Vec<ProviderSearchCandidate>,
+    settings: &AppSettings,
+    blocked: &HashSet<String>,
+) -> RetryProviderSearchResponse {
+    retain_unblocked(&mut result, blocked);
+    existing.retain(|c| {
+        c.raw_lyrics.trim().is_empty()
+            || !blocked.contains(&crate::lyrics::compute_lyric_fingerprint(&c.raw_lyrics))
+    });
+    let priority_map: HashMap<ProviderId, u32> =
+        settings.providers.iter().map(|p| (p.id, p.priority)).collect();
+    // Existing entries go first so their accumulated `sources` survive deduplication.
+    existing.extend(result.candidates.iter().cloned());
+    RetryProviderSearchResponse {
+        merged_candidates: deduplicate_and_sort_candidates(existing, &priority_map),
+        result,
+    }
+}
+
 struct PassOutcome {
     results: Vec<ProviderSearchResult>,
     canceled: bool,
@@ -262,7 +423,6 @@ struct PassOutcome {
 async fn run_provider_pass<F>(
     cfg: &OrchestratorConfig,
     ordered_providers: &[ProviderId],
-    query: &ProviderSearchQuery,
     cache: &LyricsSearchCache,
     http: &ProviderHttpClient,
     on_provider_result: &F,
@@ -283,7 +443,7 @@ where
 
         let mut res = run_provider(
             pid,
-            query,
+            &cfg.query,
             &cfg.settings,
             &cfg.secrets,
             http,
@@ -293,14 +453,7 @@ where
         )
         .await;
 
-        if !cfg.blocked_fingerprints.is_empty() && !res.candidates.is_empty() {
-            res.candidates.retain(|c| {
-                c.raw_lyrics.trim().is_empty()
-                    || !cfg
-                        .blocked_fingerprints
-                        .contains(&crate::lyrics::compute_lyric_fingerprint(&c.raw_lyrics))
-            });
-        }
+        retain_unblocked(&mut res, &cfg.blocked_fingerprints);
 
         on_provider_result(res.clone());
         let found_word = res
@@ -377,46 +530,19 @@ where
     }
 
     let first_pass =
-        run_provider_pass(&cfg, &ordered_providers, &cfg.query, cache, http, &on_provider_result)
-            .await;
-    if first_pass.canceled {
+        run_provider_pass(&cfg, &ordered_providers, cache, http, &on_provider_result).await;
+    let mut results = first_pass.results;
+    let completed = !first_pass.canceled
+        && run_variant_passes(&cfg, &mut results, cache, http, &on_provider_result).await;
+    if !completed {
         return SearchLyricsResponse {
             track_id: cfg.track_id,
             request_id: String::new(),
-            results: first_pass.results,
+            results,
             merged_candidates: Vec::new(),
             local_sidecar,
             canceled: Some(true),
         };
-    }
-
-    let mut results = first_pass.results;
-    let all_empty_without_errors = results
-        .iter()
-        .all(|r| r.ok && r.candidates.is_empty());
-    if all_empty_without_errors {
-        if let Some(retry_query) = strip_known_artist_suffix(&cfg.query) {
-            let retry_pass = run_provider_pass(
-                &cfg,
-                &ordered_providers,
-                &retry_query,
-                cache,
-                http,
-                &on_provider_result,
-            )
-            .await;
-            if retry_pass.canceled {
-                return SearchLyricsResponse {
-                    track_id: cfg.track_id,
-                    request_id: String::new(),
-                    results: retry_pass.results,
-                    merged_candidates: Vec::new(),
-                    local_sidecar,
-                    canceled: Some(true),
-                };
-            }
-            results = retry_pass.results;
-        }
     }
 
     let mut priority_map = HashMap::new();

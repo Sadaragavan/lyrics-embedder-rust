@@ -169,6 +169,17 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
 
     // Only matched track (w1) should be included by default; WAV uses sidecar mode.
     await user.click(screen.getByTestId('batch-save-btn'));
+    const dialog = screen.getByRole('dialog', { name: 'Overwrite 1 file(s)?' });
+    expect(dialog.textContent).toContain('0 item(s) will write embedded tags and 1 will write .lrc');
+    expect(batchSaveLyrics).not.toHaveBeenCalled();
+
+    // Cancel writes nothing.
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByTestId('confirm-dialog')).toBeNull();
+    expect(batchSaveLyrics).not.toHaveBeenCalled();
+
+    await user.click(screen.getByTestId('batch-save-btn'));
+    await user.click(screen.getByRole('button', { name: 'Overwrite files' }));
     await waitFor(() => {
       expect(batchSaveLyrics).toHaveBeenCalledTimes(1);
     });

@@ -15,7 +15,7 @@ use crate::providers::orchestrator::{search_track_with_priority, OrchestratorCon
 use crate::providers::search_cache::LyricsSearchCache;
 use crate::types::{
     AppSettings, BatchFetchItemResult, BatchFetchStatus, BatchProgressUpdate, BatchSaveItemResult,
-    BatchSaveTrackInput, LyricType, ProviderSearchQuery, TrackInfo,
+    BatchSaveTrackInput, LyricType, ProviderSearchQuery, SaveResult, TrackInfo,
 };
 
 pub struct BatchService {
@@ -138,6 +138,7 @@ impl BatchService {
                     None
                 },
                 query_text: None,
+                artist_text: None,
                 youtube_video_id: track.youtube_video_id.clone(),
                 youtube_match_confidence: track.youtube_match_confidence.clone(),
             };
@@ -255,9 +256,44 @@ impl BatchService {
         drafts_store: &DraftsStore,
         layer_records: &LayerRecordStore,
         unload_for_save: &UnloadForSaveFn,
-    ) -> Vec<BatchSaveItemResult> {
+    ) -> anyhow::Result<Vec<BatchSaveItemResult>> {
+        {
+            let mut lock = self.running.lock().await;
+            if *lock {
+                anyhow::bail!("A batch operation is already running.");
+            }
+            *lock = true;
+            self.cancel_flag.store(false, Ordering::SeqCst);
+        }
+
         let mut out = Vec::with_capacity(items.len());
         for item in items {
+            let file_name = std::path::Path::new(&item.file_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("track")
+                .to_string();
+            // Cancellation is honored between files; a write already in progress completes.
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                out.push(BatchSaveItemResult {
+                    track_id: item.track_id,
+                    file_name,
+                    file_path: item.file_path.clone(),
+                    result: SaveResult {
+                        ok: false,
+                        file_path: item.file_path,
+                        sidecar_lrc_path: None,
+                        wrote_embedded: false,
+                        wrote_sidecar: false,
+                        verified_type: LyricType::Empty,
+                        error_message: Some("Canceled by user.".to_string()),
+                        backup_path: None,
+                        warning_message: None,
+                    },
+                    updated_track: None,
+                });
+                continue;
+            }
             let folder_path = tracks
                 .iter()
                 .find(|t| t.id == item.track_id)
@@ -265,11 +301,6 @@ impl BatchService {
                 .or_else(|| allowed_folders.first().cloned())
                 .unwrap_or_default();
             let existing = tracks.iter().find(|t| t.id == item.track_id);
-            let file_name = std::path::Path::new(&item.file_path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("track")
-                .to_string();
 
             let res = run_save_pipeline(
                 SavePipelineInput {
@@ -309,6 +340,9 @@ impl BatchService {
                 updated_track,
             });
         }
-        out
+
+        let mut lock = self.running.lock().await;
+        *lock = false;
+        Ok(out)
     }
 }

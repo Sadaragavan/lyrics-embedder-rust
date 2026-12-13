@@ -4,6 +4,8 @@ import {
   type AppSettings,
   type LayerRecordsWarningPayload,
   type PlayerLookConfig,
+  type ProviderConfig,
+  type ProviderId,
   type ThemePreference,
 } from '../../../shared/types';
 import { getElectronApi } from '../services/electronBridge';
@@ -145,6 +147,19 @@ export async function updateAppSettings(patch: Partial<AppSettings>): Promise<Ap
   const updated = await getElectronApi().updateSettings(patch);
   setSettingsSnapshot(updated);
   return updated;
+}
+
+/** Persists a new provider list, renumbering priority from its order. */
+export async function patchProviders(next: readonly ProviderConfig[]): Promise<AppSettings> {
+  return updateAppSettings({
+    providers: next.map((p, idx) => ({ ...p, priority: idx + 1 })),
+  });
+}
+
+/** Flips one provider's `enabled` flag without changing the order. */
+export async function toggleProvider(id: ProviderId): Promise<AppSettings> {
+  const { providers } = uiStore.getState().settings;
+  return patchProviders(providers.map((p) => (p.id === id ? { ...p, enabled: !p.enabled } : p)));
 }
 
 export async function updatePlayerLook(patch: Partial<PlayerLookConfig>): Promise<AppSettings> {

@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 import type {
   LyricTextSize,
-  ProviderConfig,
   ProviderId,
   SaveMode,
   SecretKeyName,
@@ -22,6 +21,8 @@ import {
   addToast,
   setSettingsSnapshot,
   uiStore,
+  patchProviders,
+  toggleProvider,
   updateAppSettings,
 } from '../../stores/uiStore';
 import { ConfirmDialog } from '../dialogs/ConfirmDialog';
@@ -99,18 +100,6 @@ export function SettingsWorkspace() {
     setAiModel(settings.aiConfig.model);
     setAiLang(settings.aiConfig.targetLanguage);
   }, [settings.aiConfig.baseUrl, settings.aiConfig.model, settings.aiConfig.targetLanguage]);
-
-  const patchProviders = async (next: ProviderConfig[]): Promise<void> => {
-    const normalized = next.map((p, idx) => ({ ...p, priority: idx + 1 }));
-    await updateAppSettings({ providers: normalized });
-  };
-
-  const toggleProvider = (id: ProviderId): void => {
-    const updated = settings.providers.map((p) =>
-      p.id === id ? { ...p, enabled: !p.enabled } : p,
-    );
-    void patchProviders(updated);
-  };
 
   const moveProvider = (index: number, delta: -1 | 1): void => {
     const target = index + delta;
@@ -398,7 +387,7 @@ export function SettingsWorkspace() {
                     <input
                       type="checkbox"
                       checked={prov.enabled}
-                      onChange={() => toggleProvider(prov.id)}
+                      onChange={() => void toggleProvider(prov.id)}
                       aria-label={`Enable ${prov.id}`}
                       className="accent-[var(--accent)]"
                     />

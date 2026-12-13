@@ -97,6 +97,10 @@ export function LibrarySidebar() {
 
   const handleSelectTrack = (track: TrackInfo): void => {
     selectTrack(track.id);
+    // Return to Studio without touching `studioMode`, so the last view is restored.
+    if (uiStore.getState().activityTab !== 'studio') {
+      setActivityTab('studio');
+    }
     ensureTrackEditorSession(track);
     void audioEngine.loadTrack(track, false);
   };

@@ -9,7 +9,7 @@ use crate::lyrics::{
     assemble_multilayer_candidate, build_evaluated_candidate, format_lrc_timestamp,
     format_word_timestamp, has_word_timestamps, EvaluatedCandidateDraft,
 };
-use crate::providers::http_client::ProviderHttpClient;
+use crate::providers::http_client::{HttpError, ProviderHttpClient};
 use crate::providers::qrc_crypto::decode_kugou_krc_bytes;
 use crate::types::{
     LyricType, ProviderAttribution, ProviderErrorCode, ProviderId, ProviderSearchCandidate,
@@ -148,6 +148,7 @@ async fn fetch_search_candidates(
     let resp = http
         .get_bytes(url, &[("User-Agent", KUGOU_WEB_UA)], 8_000)
         .await
+        .and_then(|r| r.ensure_success())
         .map_err(map_http_err)?;
     let val = resp.json_value().map_err(map_http_err)?;
     Ok(val["candidates"].as_array().cloned().unwrap_or_default())
@@ -178,6 +179,7 @@ async fn complexsearch_candidates(
     let resp = http
         .get_bytes(&url, &[("User-Agent", KUGOU_MOBILE_UA)], 8_000)
         .await
+        .and_then(|r| r.ensure_success())
         .map_err(map_http_err)?;
     let val = resp.json_value().map_err(map_http_err)?;
     let lists = val["data"]["lists"]
@@ -188,6 +190,7 @@ async fn complexsearch_candidates(
 
     let krcs_base = endpoint("LRC_EMBEDDER_TEST_KUGOU_KRCS_URL", KUGOU_KRCS_URL);
     let mut out = Vec::new();
+    let mut hash_error: Option<HttpError> = None;
     for item in lists.iter().take(5) {
         let Some(hash) = item["FileHash"]
             .as_str()
@@ -200,20 +203,25 @@ async fn complexsearch_candidates(
             "{krcs_base}?ver=1&man=yes&client=mobi&hash={}",
             urlencoding::encode(hash)
         );
-        let Ok(krcs_resp) = http
+        let reply = http
             .get_bytes(&krcs_url, &[("User-Agent", KUGOU_MOBILE_UA)], 8_000)
             .await
-        else {
-            continue;
-        };
-        let Ok(krcs_val) = krcs_resp.json_value() else {
-            continue;
-        };
-        if let Some(cands) = krcs_val["candidates"].as_array() {
-            out.extend(cands.iter().cloned());
+            .and_then(|r| r.ensure_success())
+            .and_then(|r| r.json_value());
+        match reply {
+            Ok(val) => {
+                if let Some(cands) = val["candidates"].as_array() {
+                    out.extend(cands.iter().cloned());
+                }
+            }
+            Err(e) if e.is_transport_failure() => return Err(map_http_err(e)),
+            Err(e) => hash_error = Some(e),
         }
     }
-    Ok(out)
+    match hash_error {
+        Some(e) if out.is_empty() => Err(map_http_err(e)),
+        _ => Ok(out),
+    }
 }
 
 fn rank_candidates(
@@ -256,7 +264,7 @@ async fn download_payload(
     accesskey: &str,
     fmt: &str,
     http: &ProviderHttpClient,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, HttpError> {
     let dl_url = format!(
         "{download_base}?ver=1&client=pc&id={}&accesskey={}&fmt={fmt}&charset=utf8",
         urlencoding::encode(cid),
@@ -264,13 +272,15 @@ async fn download_payload(
     );
     let dl_resp = http
         .get_bytes(&dl_url, &[("User-Agent", KUGOU_WEB_UA)], 8_000)
-        .await
-        .ok()?;
-    let dl_json = dl_resp.json_value().ok()?;
-    let content_b64 = dl_json["content"].as_str()?;
-    base64::engine::general_purpose::STANDARD
-        .decode(content_b64.trim())
-        .ok()
+        .await?
+        .ensure_success()?;
+    let dl_json = dl_resp.json_value()?;
+    // Both `krc1` and plain LRC (`contenttype == 2`) bodies arrive Base64-encoded.
+    Ok(dl_json["content"].as_str().and_then(|content| {
+        base64::engine::general_purpose::STANDARD
+            .decode(content.trim())
+            .ok()
+    }))
 }
 
 pub async fn search(
@@ -279,7 +289,7 @@ pub async fn search(
     http: &ProviderHttpClient,
 ) -> ProviderResult {
     let title = query.query_text.as_deref().unwrap_or(&query.title).trim();
-    let artist = query.artist.trim();
+    let artist = query.artist_text.as_deref().unwrap_or(&query.artist).trim();
     let keyword = if artist.is_empty() {
         title.to_string()
     } else {
@@ -317,6 +327,7 @@ pub async fn search(
     let download_base = endpoint("LRC_EMBEDDER_TEST_KUGOU_DOWNLOAD_URL", KUGOU_DOWNLOAD_URL);
 
     let mut out: Vec<ProviderSearchCandidate> = Vec::new();
+    let mut download_error: Option<HttpError> = None;
     for item in ranked {
         let Some(cid) = item["id"].as_str() else {
             continue;
@@ -327,9 +338,14 @@ pub async fn search(
 
         let mut payload: Option<(String, Option<String>, Option<String>)> = None;
         for fmt in ["krc", "lrc"] {
-            let Some(bytes) = download_payload(&download_base, cid, accesskey, fmt, http).await
-            else {
-                continue;
+            let bytes = match download_payload(&download_base, cid, accesskey, fmt, http).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(e) if e.is_transport_failure() => return Err(map_http_err(e)),
+                Err(e) => {
+                    download_error = Some(e);
+                    continue;
+                }
             };
             if let Some(decoded) = decode_payload(&bytes) {
                 if !decoded.0.trim().is_empty() {
@@ -376,5 +392,8 @@ pub async fn search(
         ));
     }
 
-    Ok((out, false))
+    match download_error {
+        Some(e) if out.is_empty() => Err(map_http_err(e)),
+        _ => Ok((out, false)),
+    }
 }

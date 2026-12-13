@@ -265,6 +265,9 @@ pub struct ProviderSearchQuery {
     pub duration_sec: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_text: Option<String>,
+    /// Search-keyword override for the artist; scoring always uses `artist`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub youtube_video_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -347,6 +350,13 @@ pub struct ProviderSearchResult {
     pub instrumental_detected: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryProviderSearchResponse {
+    pub result: ProviderSearchResult,
+    pub merged_candidates: Vec<ProviderSearchCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

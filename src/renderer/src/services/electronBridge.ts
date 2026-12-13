@@ -19,7 +19,7 @@ import type {
   MxmTokenFetchResult,
   ProviderSearchCandidate,
   ProviderSearchProgressEvent,
-  ProviderSearchResult,
+  RetryProviderSearchResponse,
   RemovedLyricRecord,
   SaveTrackOutcome,
   SearchLyricsResponse,
@@ -76,7 +76,7 @@ function createTauriBridge(): ElectronApi {
     onMenuAction: (cb) => subscribeTauriEvent<MenuActionId>('app:menu-action', cb),
     searchLyrics: (req) => invoke<SearchLyricsResponse>('search_lyrics', { req }),
     cancelSearch: (req) => invoke<boolean>('cancel_search', { req }),
-    retryProviderSearch: (req) => invoke<ProviderSearchResult>('retry_provider_search', { req }),
+    retryProviderSearch: (req) => invoke<RetryProviderSearchResponse>('retry_provider_search', { req }),
     onSearchProviderResult: (cb) =>
       subscribeTauriEvent<ProviderSearchProgressEvent>('lyrics:search-provider-result', cb),
     updateSettings: (patch) => invoke<AppSettings>('update_settings', { patch }),

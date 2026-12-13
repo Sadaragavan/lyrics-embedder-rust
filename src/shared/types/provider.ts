@@ -28,6 +28,8 @@ export interface ProviderSearchQuery {
   album?: string;
   durationSec?: number;
   queryText?: string;
+  /** Search-keyword override for the artist; scoring always uses `artist`. */
+  artistText?: string;
   youtubeVideoId?: string;
   youtubeMatchConfidence?: 'sure' | 'unsure' | null;
 }

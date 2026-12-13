@@ -104,16 +104,31 @@ export function hydrateEditorDrafts(
   }));
 }
 
-/** Pure read-only snapshot builder (safe during React render with zero store writes). */
+/**
+ * Pure read-only snapshot builder (safe during React render with zero store writes). Returns the
+ * stored session itself while the track is unchanged; otherwise reconciles it: a clean session is
+ * rebuilt, a dirty one keeps its edits and is compared against the new baseline.
+ */
 export function buildTrackSessionPreview(
   track: TrackInfo,
   state: EditorState = editorStore.getState(),
 ): TrackEditorSession {
+  const baselineRaw = serializeLyrics(track.activeLyrics, { keepWordTimestamps: true });
   const existing = state.sessionsByTrackId[track.id];
   if (existing) {
-    return existing;
+    if (existing.baselineRaw === baselineRaw && existing.filePath === track.filePath) {
+      return existing;
+    }
+    if (!existing.dirty) {
+      return buildSessionFromRaw(track, baselineRaw, baselineRaw, track.savedLineRoles);
+    }
+    return {
+      ...existing,
+      baselineRaw,
+      filePath: track.filePath,
+      dirty: existing.rawText !== baselineRaw,
+    };
   }
-  const baselineRaw = serializeLyrics(track.activeLyrics, { keepWordTimestamps: true });
   const draft = state.draftsByTrackId[track.id];
   const initialRaw = draft ? draft.rawText : baselineRaw;
   return buildSessionFromRaw(track, initialRaw, baselineRaw, track.savedLineRoles);
@@ -128,30 +143,28 @@ export function useTrackEditorSession(track: TrackInfo): TrackEditorSession {
     ensureTrackEditorSession(track);
   }, [track]);
 
-  return useMemo(
-    () =>
-      storedSession ??
-      buildTrackSessionPreview(track, {
-        ...editorStore.getState(),
-        ...(storedDraft ? { draftsByTrackId: { [track.id]: storedDraft } } : {}),
-      }),
-    [storedSession, storedDraft, track],
-  );
+  return useMemo(() => {
+    const state = editorStore.getState();
+    return buildTrackSessionPreview(track, {
+      ...state,
+      sessionsByTrackId: storedSession ? { [track.id]: storedSession } : {},
+      draftsByTrackId: storedDraft ? { [track.id]: storedDraft } : state.draftsByTrackId,
+    });
+  }, [storedSession, storedDraft, track]);
 }
 
 export function ensureTrackEditorSession(track: TrackInfo): TrackEditorSession {
   const existing = editorStore.getState().sessionsByTrackId[track.id];
-  if (existing) {
-    return existing;
-  }
   const session = buildTrackSessionPreview(track);
-  editorStore.setState((s) => ({
-    ...s,
-    sessionsByTrackId: {
-      ...s.sessionsByTrackId,
-      [track.id]: session,
-    },
-  }));
+  if (session !== existing) {
+    editorStore.setState((s) => ({
+      ...s,
+      sessionsByTrackId: {
+        ...s.sessionsByTrackId,
+        [track.id]: session,
+      },
+    }));
+  }
   return session;
 }
 

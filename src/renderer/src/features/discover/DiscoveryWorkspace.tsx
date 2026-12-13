@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import {
   AlertCircle,
   Ban,
@@ -24,13 +24,19 @@ import { upsertLibraryTrack } from '../../stores/libraryStore';
 import {
   blacklistCandidate,
   cancelTrackSearch,
+  pruneProviderFromSearch,
   retrySingleProviderSearch,
   searchStore,
   selectCandidateForTrack,
   startTrackSearch,
 } from '../../stores/searchStore';
-import { addToast, setStudioMode, uiStore } from '../../stores/uiStore';
+import { addToast, setStudioMode, toggleProvider, uiStore } from '../../stores/uiStore';
 import { CandidateInspector } from './CandidateInspector';
+import {
+  applyCandidateFilters,
+  DEFAULT_CANDIDATE_FILTERS,
+  type CandidateFilters,
+} from './candidateFilters';
 
 export interface DiscoveryWorkspaceProps {
   track: TrackInfo;
@@ -39,8 +45,16 @@ export interface DiscoveryWorkspaceProps {
 function providerChipTooltip(
   provider: ProviderId,
   result: ProviderSearchResult | undefined,
-  opts: { isRunning: boolean; hasMusixmatchToken: boolean; hasYoutubeVideoId: boolean },
+  opts: {
+    enabled: boolean;
+    isRunning: boolean;
+    hasMusixmatchToken: boolean;
+    hasYoutubeVideoId: boolean;
+  },
 ): string {
+  if (!opts.enabled) {
+    return 'disabled — click to enable';
+  }
   if (
     result?.skippedReason === 'token_required' ||
     (provider === 'musixmatch' && !opts.hasMusixmatchToken)
@@ -74,13 +88,53 @@ function providerChipTooltip(
   return `${provider} has not run yet`;
 }
 
+const MIN_TYPE_OPTIONS = [
+  ['any', 'Any type'],
+  ['synced', 'Synced+'],
+  ['word', 'Word'],
+] as const;
+
+const LAYER_OPTIONS = [
+  ['translation', 'Has translation'],
+  ['romanization', 'Has romanization'],
+] as const;
+
+function FilterToggle({
+  pressed,
+  label,
+  onClick,
+  children,
+}: {
+  pressed: boolean;
+  label?: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={pressed}
+      aria-label={label}
+      onClick={onClick}
+      className={`rounded-md border px-2 py-0.5 ${
+        pressed
+          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+          : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
 /** Provider search workspace with live status chips, YTM video matching, and candidate layer inspection. */
 export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
   const searchState = useStore(searchStore, (s) => s.byTrackId[track.id]);
   const allProviders = useStore(uiStore, (s) => s.settings.providers);
   const hasMusixmatchToken = useStore(uiStore, (s) => s.settings.hasMusixmatchToken);
-  const enabledProviders = useMemo(
-    () => allProviders.filter((p) => p.enabled),
+  // ytmusic-search only links videos and is never a lyric source, so it gets no chip.
+  const chipProviders = useMemo(
+    () => allProviders.filter((p) => p.id !== 'ytmusic-search'),
     [allProviders],
   );
 
@@ -90,9 +144,53 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
   const [ytmLoading, setYtmLoading] = useState(false);
 
   const merged = searchState?.mergedCandidates ?? [];
+
+  const [filters, setFilters] = useState<CandidateFilters>(DEFAULT_CANDIDATE_FILTERS);
+  const [filterTrackId, setFilterTrackId] = useState(track.id);
+  if (filterTrackId !== track.id) {
+    setFilterTrackId(track.id);
+    setFilters(DEFAULT_CANDIDATE_FILTERS);
+  }
+
+  const mergedCandidates = searchState?.mergedCandidates;
+  const providerOptions = useMemo(
+    () => [...new Set((mergedCandidates ?? []).flatMap((c) => c.sources))],
+    [mergedCandidates],
+  );
+  // A picked provider that no longer has candidates stops filtering.
+  const activeProviders = useMemo(() => {
+    const picked = providerOptions.filter((id) => filters.providers?.has(id));
+    return picked.length > 0 ? new Set(picked) : null;
+  }, [providerOptions, filters.providers]);
+  const filtered = useMemo(
+    () =>
+      applyCandidateFilters(mergedCandidates ?? [], { ...filters, providers: activeProviders }),
+    [mergedCandidates, filters, activeProviders],
+  );
+  // Derived only: the stored pick is left alone so clearing filters brings it back.
   const selectedCandidate =
-    merged.find((c) => c.id === searchState?.selectedCandidateId) ?? merged[0] ?? null;
+    filtered.find((c) => c.id === searchState?.selectedCandidateId) ?? filtered[0] ?? null;
   const instrumentalHit = Boolean(searchState?.results.some((r) => r.instrumentalDetected));
+
+  const toggleFilterProvider = (id: ProviderId): void => {
+    const next = new Set(activeProviders ?? []);
+    if (!next.delete(id)) next.add(id);
+    setFilters((f) => ({ ...f, providers: next.size > 0 ? next : null }));
+  };
+
+  const handleToggleProvider = async (id: ProviderId, wasEnabled: boolean): Promise<void> => {
+    try {
+      await toggleProvider(id);
+      if (wasEnabled) pruneProviderFromSearch(track.id, id);
+      addToast(
+        'info',
+        `${id} ${wasEnabled ? 'disabled' : 'enabled'}`,
+        wasEnabled ? undefined : 'It will be used on the next search.',
+      );
+    } catch (err) {
+      addToast('error', 'Provider update failed', err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const runSearch = (): void => {
     void startTrackSearch(track, {
@@ -238,18 +336,25 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
         </div>
 
         {/* Provider Live Status Strip */}
-        {enabledProviders.length > 0 && (
+        {chipProviders.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            {enabledProviders.map((prov) => {
-              const res = searchState?.results.find((r) => r.provider === prov.id);
-              const isRunning = Boolean(searchState?.searching && !res);
-              const rawFailed = Boolean(res && !res.ok);
+            {chipProviders.map((prov) => {
+              const res = prov.enabled
+                ? searchState?.results.find((r) => r.provider === prov.id)
+                : undefined;
+              const retrying = searchState?.retryingProvider;
+              const isRunning = Boolean(
+                prov.enabled &&
+                  searchState?.searching &&
+                  (retrying ? retrying === prov.id : !res),
+              );
               const neutralSkipped =
-                res?.skippedReason === 'token_required' ||
-                (prov.id === 'musixmatch' && !hasMusixmatchToken);
-              const failed = rawFailed && !neutralSkipped;
+                prov.enabled &&
+                (Boolean(res?.skippedReason) || (prov.id === 'musixmatch' && !hasMusixmatchToken));
+              const failed = Boolean(res && !res.ok) && !neutralSkipped;
               const hitCount = res?.ok ? res.candidates.length : 0;
               const tooltip = providerChipTooltip(prov.id, res, {
+                enabled: prov.enabled,
                 isRunning,
                 hasMusixmatchToken,
                 hasYoutubeVideoId: Boolean(track.youtubeVideoId),
@@ -261,20 +366,33 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
                   title={tooltip}
                   data-testid={`provider-chip-${prov.id}`}
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
-                    failed
-                      ? 'border-[var(--border-strong)] bg-[var(--status-error-soft)] text-[var(--status-error)]'
-                      : hitCount > 0
-                        ? 'border-[var(--border-subtle)] bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                    !prov.enabled
+                      ? 'border-dashed border-[var(--border-subtle)] text-[var(--text-muted)]'
+                      : failed
+                        ? 'border-[var(--border-strong)] bg-[var(--status-error-soft)] text-[var(--status-error)]'
+                        : hitCount > 0
+                          ? 'border-[var(--border-subtle)] bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
                   }`}
                 >
-                  <span>{prov.id}</span>
+                  <button
+                    type="button"
+                    aria-pressed={prov.enabled}
+                    aria-label={`${prov.enabled ? 'Disable' : 'Enable'} ${prov.id}`}
+                    onClick={() => void handleToggleProvider(prov.id, prov.enabled)}
+                    className="cursor-pointer hover:underline"
+                  >
+                    {prov.id}
+                  </button>
+                  {!prov.enabled && <span className="text-[10px]">disabled</span>}
                   {isRunning && <RefreshCw className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />}
-                  {res?.ok && <span className="font-mono text-[10px]">({hitCount})</span>}
-                  {neutralSkipped && !res?.ok && (
+                  {res?.ok && !neutralSkipped && (
+                    <span className="font-mono text-[10px]">({hitCount})</span>
+                  )}
+                  {neutralSkipped && (
                     <span className="text-[10px] text-[var(--text-muted)]">skipped</span>
                   )}
-                  {failed && (
+                  {failed && !searchState?.searching && (
                     <button
                       type="button"
                       onClick={() =>
@@ -294,6 +412,61 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {merged.length > 0 && (
+          <div
+            role="group"
+            aria-label="Candidate filters"
+            className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px]"
+          >
+            <div className="flex flex-wrap items-center gap-1">
+              <FilterToggle
+                pressed={filters.likelyOnly}
+                onClick={() => setFilters((f) => ({ ...f, likelyOnly: !f.likelyOnly }))}
+              >
+                Likely only
+              </FilterToggle>
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {MIN_TYPE_OPTIONS.map(([value, label]) => (
+                <FilterToggle
+                  key={value}
+                  pressed={filters.minLyricType === value}
+                  onClick={() => setFilters((f) => ({ ...f, minLyricType: value }))}
+                >
+                  {label}
+                </FilterToggle>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {LAYER_OPTIONS.map(([value, label]) => (
+                <FilterToggle
+                  key={value}
+                  pressed={filters.layers === value}
+                  onClick={() =>
+                    setFilters((f) => ({ ...f, layers: f.layers === value ? 'any' : value }))
+                  }
+                >
+                  {label}
+                </FilterToggle>
+              ))}
+            </div>
+            {providerOptions.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {providerOptions.map((id) => (
+                  <FilterToggle
+                    key={id}
+                    label={`Filter by ${id}`}
+                    pressed={Boolean(activeProviders?.has(id))}
+                    onClick={() => toggleFilterProvider(id)}
+                  >
+                    {id}
+                  </FilterToggle>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -371,8 +544,19 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
                 ? 'Searching enabled providers...'
                 : 'Click Search Providers to look up lyrics.'}
             </div>
+          ) : filtered.length === 0 ? (
+            <div className="flex h-40 flex-col items-center justify-center gap-2 text-center text-xs text-[var(--text-muted)]">
+              <span>No candidates match the active filters</span>
+              <button
+                type="button"
+                onClick={() => setFilters(DEFAULT_CANDIDATE_FILTERS)}
+                className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                Reset filters
+              </button>
+            </div>
           ) : (
-            merged.map((cand) => {
+            filtered.map((cand) => {
               const selected = selectedCandidate?.id === cand.id;
               return (
                 <div

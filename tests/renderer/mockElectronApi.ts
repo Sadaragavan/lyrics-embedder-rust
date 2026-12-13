@@ -73,10 +73,8 @@ export function createMockElectronApi(overrides?: Partial<ElectronApi>): Electro
     })),
     cancelSearch: vi.fn(async () => false),
     retryProviderSearch: vi.fn(async (req) => ({
-      provider: req.provider,
-      ok: true,
-      candidates: [],
-      elapsedMs: 1,
+      result: { provider: req.provider, ok: true, candidates: [], elapsedMs: 1 },
+      mergedCandidates: req.existingCandidates ?? [],
     })),
     onSearchProviderResult: vi.fn(() => () => undefined),
     updateSettings: vi.fn(async (patch) => {

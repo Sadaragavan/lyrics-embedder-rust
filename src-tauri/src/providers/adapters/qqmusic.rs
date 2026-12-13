@@ -8,7 +8,7 @@ use crate::lyrics::{
     assemble_multilayer_candidate, build_evaluated_candidate, format_lrc_timestamp,
     format_word_timestamp, EvaluatedCandidateDraft,
 };
-use crate::providers::http_client::{HttpError, HttpErrorKind, ProviderHttpClient};
+use crate::providers::http_client::{HttpError, ProviderHttpClient};
 use crate::providers::qrc_crypto::decode_qqmusic_qrc_hex;
 use crate::types::{
     LyricType, ProviderAttribution, ProviderErrorCode, ProviderId, ProviderSearchCandidate,
@@ -82,11 +82,24 @@ fn decode_b64_or_plain(s: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
+fn is_undecoded_hex(text: &str) -> bool {
+    text.len() >= 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn must_fail_fast(err: &HttpError) -> bool {
-    matches!(
-        err.kind,
-        HttpErrorKind::ConnectTimeout | HttpErrorKind::Timeout | HttpErrorKind::Blocked
-    ) || err.is_connect_or_dns_failure()
+    err.is_transport_failure()
+}
+
+fn rejected_error(val: &Value) -> (ProviderErrorCode, String) {
+    let code = val["req_0"]["code"]
+        .as_i64()
+        .filter(|c| *c != 0 && *c != 200)
+        .or_else(|| val["code"].as_i64())
+        .unwrap_or(0);
+    (
+        ProviderErrorCode::Network,
+        format!("QQ Music search rejected (code {code})."),
+    )
 }
 
 fn qq_code_ok(val: &Value) -> bool {
@@ -153,7 +166,7 @@ fn primary_song_list(val: &Value) -> Vec<Value> {
 async fn lite_fallback_search(
     keyword: &str,
     http: &ProviderHttpClient,
-) -> Result<Vec<Value>, (ProviderErrorCode, String)> {
+) -> Result<Value, HttpError> {
     let url = env_endpoint("LRC_EMBEDDER_TEST_QQMUSIC_FALLBACK_URL", QQ_FALLBACK_MUSICU_URL);
     let session_body = json!({
         "comm": { "ct": "11", "cv": QQ_COMM },
@@ -165,8 +178,7 @@ async fn lite_fallback_search(
     });
     let session_val = http
         .post_json_checked(&url, &session_body, &QQ_HEADERS, 8_000)
-        .await
-        .map_err(map_http_err)?;
+        .await?;
     let session = session_val["req_0"]["data"]["session"].clone();
 
     let search_body = json!({
@@ -186,27 +198,24 @@ async fn lite_fallback_search(
             }
         }
     });
-    let val = http
-        .post_json_checked(&url, &search_body, &QQ_HEADERS, 8_000)
+    http.post_json_checked(&url, &search_body, &QQ_HEADERS, 8_000)
         .await
-        .map_err(map_http_err)?;
-    Ok(primary_song_list(&val))
 }
 
 async fn legacy_fallback_search(
     keyword: &str,
     http: &ProviderHttpClient,
-) -> Result<Vec<Value>, (ProviderErrorCode, String)> {
+) -> Result<Vec<Value>, HttpError> {
     let smartbox_base = env_endpoint("LRC_EMBEDDER_TEST_QQMUSIC_SMARTBOX_URL", QQ_SMARTBOX_URL);
     let smartbox_url = format!(
         "{smartbox_base}?format=json&key={}",
         urlencoding::encode(keyword)
     );
-    let smartbox_resp = http
+    let smartbox_val = http
         .get_bytes(&smartbox_url, &QQ_HEADERS, 8_000)
-        .await
-        .map_err(map_http_err)?;
-    let smartbox_val = smartbox_resp.json_value().map_err(map_http_err)?;
+        .await?
+        .ensure_success()?
+        .json_value()?;
     let items = smartbox_val["data"]["song"]["itemlist"]
         .as_array()
         .cloned()
@@ -225,11 +234,11 @@ async fn legacy_fallback_search(
             "{play_base}?format=json&songmid={}",
             urlencoding::encode(mid)
         );
-        let play_resp = http
+        let play_val = http
             .get_bytes(&play_url, &QQ_HEADERS, 8_000)
-            .await
-            .map_err(map_http_err)?;
-        let play_val = play_resp.json_value().map_err(map_http_err)?;
+            .await?
+            .ensure_success()?
+            .json_value()?;
         if let Some(arr) = play_val["data"].as_array() {
             songs.extend(arr.iter().cloned());
         }
@@ -248,7 +257,7 @@ async fn fetch_lyrics(
     song_id: i64,
     song_mid: &str,
     http: &ProviderHttpClient,
-) -> Option<LyricPayload> {
+) -> Result<Option<LyricPayload>, HttpError> {
     let musicu_url = env_endpoint("LRC_EMBEDDER_TEST_QQMUSIC_URL", QQ_MUSICU_URL);
     let lrc_body = json!({
         "comm": { "ct": "11", "cv": QQ_COMM },
@@ -266,6 +275,7 @@ async fn fetch_lyrics(
         }
     });
     let mut payload: Option<LyricPayload> = None;
+    let mut primary_error: Option<HttpError> = None;
     match http
         .post_json_checked(&musicu_url, &lrc_body, &QQ_HEADERS, 8_000)
         .await
@@ -276,15 +286,23 @@ async fn fetch_lyrics(
             let trans_raw = data["trans"].as_str().map(decode_b64_or_plain).unwrap_or_default();
             let roma_raw = data["roma"].as_str().map(decode_b64_or_plain).unwrap_or_default();
 
-            let qrc_decoded = decode_qqmusic_qrc_hex(qrc_hex)
-                .ok()
-                .map(|xml| parse_qq_qrc_xml(&xml))
+            let decrypted = decode_qqmusic_qrc_hex(qrc_hex).ok();
+            let qrc_decoded = decrypted
+                .as_deref()
+                .map(parse_qq_qrc_xml)
                 .unwrap_or_default();
             let has_word = !qrc_decoded.trim().is_empty();
             let primary_raw = if has_word {
                 qrc_decoded
             } else {
-                decode_b64_or_plain(qrc_hex)
+                match decrypted {
+                    // Decrypted but not word-timed: keep it only when it is already LRC.
+                    Some(text) if text.trim_start().starts_with('[') => text,
+                    Some(_) => String::new(),
+                    None => Some(decode_b64_or_plain(qrc_hex))
+                        .filter(|s| !is_undecoded_hex(s))
+                        .unwrap_or_default(),
+                }
             };
             if !primary_raw.trim().is_empty() {
                 payload = Some(LyricPayload {
@@ -297,8 +315,9 @@ async fn fetch_lyrics(
         }
         Err(e) => {
             if must_fail_fast(&e) {
-                return None;
+                return Err(e);
             }
+            primary_error = Some(e);
         }
     }
 
@@ -308,11 +327,11 @@ async fn fetch_lyrics(
             "{legacy_base}?songmid={}&format=json&nobase64=1",
             urlencoding::encode(song_mid)
         );
-        let resp = http
+        let val = http
             .get_bytes(&legacy_url, &QQ_HEADERS, 8_000)
-            .await
-            .ok()?;
-        let val = resp.json_value().ok()?;
+            .await?
+            .ensure_success()?
+            .json_value()?;
         let primary_raw = decode_b64_or_plain(val["lyric"].as_str().unwrap_or_default());
         if !primary_raw.trim().is_empty() {
             payload = Some(LyricPayload {
@@ -326,7 +345,10 @@ async fn fetch_lyrics(
         }
     }
 
-    payload
+    match (payload, primary_error) {
+        (None, Some(err)) => Err(err),
+        (payload, _) => Ok(payload),
+    }
 }
 
 pub async fn search(
@@ -337,7 +359,7 @@ pub async fn search(
     let keyword = format!(
         "{} {}",
         query.query_text.as_deref().unwrap_or(&query.title).trim(),
-        query.artist.trim()
+        query.artist_text.as_deref().unwrap_or(&query.artist).trim()
     )
     .trim()
     .to_string();
@@ -360,30 +382,61 @@ pub async fn search(
         }
     });
 
+    // A reachable-but-rejecting endpoint may fall back; its error is kept so that an empty
+    // fallback is never reported (or cached) as a genuine "no results".
+    let mut pending_error: Option<(ProviderErrorCode, String)> = None;
     let search_val = match http
         .post_json_checked(&musicu_url, &search_body, &QQ_HEADERS, 8_000)
         .await
     {
-        Ok(v) => v,
+        Ok(v) => {
+            if !qq_code_ok(&v) {
+                pending_error = Some(rejected_error(&v));
+            }
+            v
+        }
         Err(e) => {
             if must_fail_fast(&e) {
                 return Err(map_http_err(e));
             }
+            pending_error = Some(map_http_err(e));
             Value::Null
         }
     };
 
     let mut songs = primary_song_list(&search_val);
     if songs.is_empty() || !qq_code_ok(&search_val) {
-        songs = lite_fallback_search(&keyword, http).await?;
+        songs = match lite_fallback_search(&keyword, http).await {
+            Ok(val) => {
+                if !qq_code_ok(&val) {
+                    pending_error = Some(rejected_error(&val));
+                }
+                primary_song_list(&val)
+            }
+            Err(e) => {
+                if must_fail_fast(&e) {
+                    return Err(map_http_err(e));
+                }
+                pending_error = Some(map_http_err(e));
+                Vec::new()
+            }
+        };
     }
     if songs.is_empty() {
-        songs = legacy_fallback_search(&keyword, http).await?;
+        songs = legacy_fallback_search(&keyword, http)
+            .await
+            .map_err(map_http_err)?;
+    }
+    if songs.is_empty() {
+        if let Some(err) = pending_error {
+            return Err(err);
+        }
     }
 
     let ranked = rank_songs(songs, query.duration_sec, duration_tolerance_sec);
 
     let mut out: Vec<ProviderSearchCandidate> = Vec::new();
+    let mut lyric_error: Option<(ProviderErrorCode, String)> = None;
     for song in ranked {
         let song_id = song["id"].as_i64().unwrap_or(0);
         let song_mid = song["mid"].as_str().unwrap_or("").to_string();
@@ -403,8 +456,16 @@ pub async fn search(
         let album = song["album"]["name"].as_str().unwrap_or("").to_string();
         let dur_sec = song_duration_sec(&song);
 
-        let Some(payload) = fetch_lyrics(song_id, &song_mid, http).await else {
-            continue;
+        let payload = match fetch_lyrics(song_id, &song_mid, http).await {
+            Ok(Some(payload)) => payload,
+            Ok(None) => continue,
+            Err(e) => {
+                if must_fail_fast(&e) {
+                    return Err(map_http_err(e));
+                }
+                lyric_error = Some(map_http_err(e));
+                continue;
+            }
         };
 
         let assembled = assemble_multilayer_candidate(
@@ -443,5 +504,8 @@ pub async fn search(
         out.push(cand);
     }
 
-    Ok((out, false))
+    match lyric_error {
+        Some(err) if out.is_empty() => Err(err),
+        _ => Ok((out, false)),
+    }
 }
