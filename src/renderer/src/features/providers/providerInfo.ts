@@ -22,7 +22,7 @@ export const PROVIDER_LABELS: Record<ProviderId, string> = {
 /** Limusic's note also carries its privacy disclosure. */
 export const PROVIDER_AVAILABILITY: Record<ProviderId, string> = {
   limusic:
-    'Always on. Each lookup needs a YouTube Music match and sends video ID, title, artist, and length (GET lookup-only).',
+    'On and first by default. Each lookup needs a YouTube Music match and sends video ID, title, artist, and length (GET lookup-only).',
   lrclib: 'Synced and plain lyrics. No sign-in.',
   boidu: 'Word-by-word and synced. No sign-in for songs it has already cached.',
   unison: 'Community lyrics. No sign-in.',
@@ -43,11 +43,15 @@ export const FORMAT_LABELS: Record<PriorityFormat, string> = {
   plain: 'Plain',
 };
 
-export const isAlwaysOn = (id: ProviderId): boolean => id === 'limusic';
 export const isComingSoon = (id: ProviderId): boolean => id === 'musixmatch';
 export const isRegional = (id: ProviderId): boolean => id === 'netease' || id === 'qqmusic';
 
 const FORMATS: readonly PriorityFormat[] = ['word', 'synced', 'plain'];
+
+/** The timing levels a source can return, most detailed first. */
+export function providerFormats(id: ProviderId): PriorityFormat[] {
+  return FORMATS.filter((format) => hasFormat(id, format));
+}
 
 /** Mirrors `provider_has_format` in the Rust settings store. */
 function hasFormat(id: ProviderId, format: PriorityFormat): boolean {
@@ -57,29 +61,13 @@ function hasFormat(id: ProviderId, format: PriorityFormat): boolean {
   return true;
 }
 
-/** Keeps each Limusic row ahead of every other row of the same format. */
-export function pinAlwaysOnRows(rows: readonly PriorityEntry[]): PriorityEntry[] {
-  const next = rows.filter((r) => !isAlwaysOn(r.provider));
-  for (const format of FORMATS) {
-    const pinned = rows.find((r) => isAlwaysOn(r.provider) && r.format === format);
-    if (!pinned) continue;
-    const at = next.findIndex((r) => r.format === format);
-    next.splice(at < 0 ? next.length : at, 0, pinned);
-  }
-  return next;
-}
-
 /** The saved priority list, or one derived from the provider order when none is saved. */
 export function resolvePriorityOrder(
   saved: readonly PriorityEntry[] | undefined,
   providers: readonly ProviderConfig[],
 ): PriorityEntry[] {
   if (saved && saved.length > 0) return [...saved];
-  return pinAlwaysOnRows(
-    FORMATS.flatMap((format) =>
-      providers
-        .filter((p) => hasFormat(p.id, format))
-        .map((p) => ({ provider: p.id, format })),
-    ),
+  return FORMATS.flatMap((format) =>
+    providers.filter((p) => hasFormat(p.id, format)).map((p) => ({ provider: p.id, format })),
   );
 }

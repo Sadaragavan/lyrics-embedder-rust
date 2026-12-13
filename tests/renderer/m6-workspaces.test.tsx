@@ -66,6 +66,7 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
 
   afterEach(() => {
     cleanup();
+    window.localStorage.clear();
     batchStore.setState({
       running: false,
       progress: null,
@@ -267,18 +268,30 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
     });
     setTestElectronApi(api);
 
+    // Limusic on and first, as a new install has it.
+    setSettingsSnapshot({
+      ...uiStore.getState().settings,
+      providers: [
+        { id: 'limusic', enabled: true, priority: 1 },
+        { id: 'lrclib', enabled: true, priority: 2 },
+        { id: 'netease', enabled: true, priority: 3 },
+      ],
+    });
     const user = userEvent.setup();
     render(<SettingsWorkspace />);
+    // Priority and accounts start folded away.
+    expect(screen.queryByRole('button', { name: 'Move netease synced up' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Expand all' }));
 
-    // Limusic is always on, with its explicit privacy disclosure.
+    // Limusic can be switched off, and carries its explicit privacy disclosure.
     const limusicCheckbox = screen.getByLabelText('Enable limusic') as HTMLInputElement;
     expect(limusicCheckbox.checked).toBe(true);
-    expect(limusicCheckbox.disabled).toBe(true);
+    expect(limusicCheckbox.disabled).toBe(false);
     const limusicNote = screen.getByTestId('limusic-privacy-note').textContent ?? '';
     expect(limusicNote).toContain('needs a YouTube Music match');
     expect(limusicNote).toContain('video ID, title, artist, and length');
 
-    // Reorder source and format rows; Limusic rows stay pinned.
+    // Reorder source and format rows; the top row cannot move further up.
     const limusicUp = screen.getByRole('button', { name: 'Move limusic word-by-word up' });
     expect((limusicUp as HTMLButtonElement).disabled).toBe(true);
     await user.click(screen.getByRole('button', { name: 'Move netease synced up' }));
@@ -342,6 +355,7 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
 
     const user = userEvent.setup();
     render(<SettingsWorkspace />);
+    await user.click(screen.getByRole('button', { name: 'Expand all' }));
 
     const boiduUrlInput = screen.getByLabelText('Self-Hosted Boidu Base URL') as HTMLInputElement;
     await user.clear(boiduUrlInput);

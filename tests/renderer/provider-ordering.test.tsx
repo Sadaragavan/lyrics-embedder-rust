@@ -80,6 +80,7 @@ const videoMatch = vi.fn(async () => ({
 describe('Discover source order, YouTube Music match and region handling', () => {
   afterEach(() => {
     cleanup();
+    window.localStorage.clear();
     searchStore.setState({ byTrackId: {}, notOnYtMusic: {} });
     libraryStore.setState((s) => ({ ...s, tracks: [], selectedTrackId: null }));
     uiStore.setState((s) => ({ ...s, toasts: [] }));
@@ -90,12 +91,15 @@ describe('Discover source order, YouTube Music match and region handling', () =>
   it('lists switched-on sources first, then puts sources with lyrics ahead after a search', async () => {
     useProviders(['kugou', false], ['netease', true], ['lrclib', true], ['musixmatch', true]);
     setTestElectronApi(createMockElectronApi({ searchLyrics: searchReturning([hit('lrclib')]) }));
+    const user = userEvent.setup();
     render(<DiscoveryWorkspace track={track} />);
-    expect(chipOrder()).toEqual(['netease', 'lrclib', 'kugou', 'musixmatch']);
-    expect(screen.queryByRole('button', { name: /musixmatch/i })).toBeNull();
+    // Switched-off sources start folded away, and Musixmatch is not listed at all.
+    expect(chipOrder()).toEqual(['netease', 'lrclib']);
+    await user.click(screen.getByRole('button', { name: /^Disabled/ }));
+    expect(chipOrder()).toEqual(['netease', 'lrclib', 'kugou']);
 
-    await userEvent.setup().click(screen.getByTestId('search-lyrics-btn'));
-    await waitFor(() => expect(chipOrder()).toEqual(['lrclib', 'netease', 'kugou', 'musixmatch']));
+    await user.click(screen.getByTestId('search-lyrics-btn'));
+    await waitFor(() => expect(chipOrder()).toEqual(['lrclib', 'netease', 'kugou']));
   });
 
   it('asks for a YouTube Music match before searching; Skip asks again, Isn’t listed does not', async () => {
@@ -104,7 +108,7 @@ describe('Discover source order, YouTube Music match and region handling', () =>
     setTestElectronApi(createMockElectronApi({ searchLyrics, searchYtMusicVideoId: videoMatch }));
     const user = userEvent.setup();
     render(<DiscoveryWorkspace track={track} />);
-    expect(screen.queryByRole('button', { name: /able limusic/ })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Disable limusic' })).toBeTruthy();
 
     await user.click(screen.getByTestId('search-lyrics-btn'));
     await screen.findByRole('button', { name: 'Use Match' });
@@ -132,6 +136,52 @@ describe('Discover source order, YouTube Music match and region handling', () =>
     await user.click(await screen.findByRole('button', { name: 'Use Match' }));
     await waitFor(() => expect(searchLyrics).toHaveBeenCalledTimes(1));
     expect(searchLyrics.mock.calls[0]![0].query.youtubeVideoId).toBe('dQw4w9WgXcQ');
+  });
+
+  it('stops asking for a match once Limusic is switched off', async () => {
+    useProviders(['limusic', true], ['lrclib', true]);
+    const searchLyrics = searchReturning([]);
+    setTestElectronApi(createMockElectronApi({ searchLyrics, searchYtMusicVideoId: videoMatch }));
+    const user = userEvent.setup();
+    render(<DiscoveryWorkspace track={track} />);
+
+    await user.click(screen.getByRole('button', { name: 'Disable limusic' }));
+    await waitFor(() =>
+      expect(
+        uiStore.getState().settings.providers.find((p) => p.id === 'limusic')?.enabled,
+      ).toBe(false),
+    );
+    await user.click(screen.getByTestId('search-lyrics-btn'));
+    await waitFor(() => expect(searchLyrics).toHaveBeenCalledTimes(1));
+    expect(videoMatch).not.toHaveBeenCalled();
+  });
+
+  it('says which identical results a card stands for', async () => {
+    useProviders(['kugou', true], ['lrclib', true]);
+    const card = { ...hit('kugou').candidates[0]!, sources: ['kugou', 'lrclib'] as ProviderId[] };
+    const copy = { ...card, id: 'kugou-2' };
+    card.mergedIds = ['kugou-1', 'kugou-2', 'lrclib-1'];
+    const results: ProviderSearchResult[] = [
+      { ...hit('kugou'), candidates: [card, copy] },
+      hit('lrclib'),
+    ];
+    setTestElectronApi(
+      createMockElectronApi({
+        searchLyrics: vi.fn(async (req: Parameters<ElectronApi['searchLyrics']>[0]) => ({
+          trackId: req.trackId,
+          requestId: req.requestId,
+          results,
+          mergedCandidates: [card],
+          localSidecar: null,
+        })),
+      }),
+    );
+    render(<DiscoveryWorkspace track={track} />);
+
+    await userEvent.setup().click(screen.getByTestId('search-lyrics-btn'));
+    expect((await screen.findByTestId('candidate-card-kugou-1')).textContent).toContain(
+      'Identical results: Kugou ×2, LRCLIB',
+    );
   });
 
   const blocked: ProviderSearchResult = {

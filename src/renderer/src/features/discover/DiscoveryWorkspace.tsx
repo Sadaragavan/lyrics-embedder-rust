@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { parseLyrics } from '../../../../shared/lyrics';
 import type {
+  ProviderConfig,
   ProviderId,
   ProviderSearchCandidate,
   ProviderSearchResult,
@@ -38,7 +39,9 @@ import {
   DEFAULT_CANDIDATE_FILTERS,
   type CandidateFilters,
 } from './candidateFilters';
-import { isAlwaysOn, isComingSoon } from '../providers/providerInfo';
+import { CollapsibleGroup, CollapsibleRow } from '../common/collapsible';
+import { isComingSoon, PROVIDER_LABELS } from '../providers/providerInfo';
+import { TYPE_BADGE_CLASS } from './typeBadge';
 
 export interface DiscoveryWorkspaceProps {
   track: TrackInfo;
@@ -53,9 +56,6 @@ function providerChipTooltip(
     hasYoutubeVideoId: boolean;
   },
 ): string {
-  if (isComingSoon(provider)) {
-    return 'Musixmatch is coming soon';
-  }
   if (!opts.enabled) {
     return 'disabled — click to enable';
   }
@@ -128,21 +128,36 @@ function FilterToggle({
   );
 }
 
+/** Says which results a card stands for when identical ones were folded into it. */
+function identicalNote(
+  card: ProviderSearchCandidate,
+  results: readonly ProviderSearchResult[],
+): string | null {
+  const ids = new Set(card.mergedIds ?? []);
+  if (ids.size < 2) return null;
+  const parts = results.flatMap((r) => {
+    const count = r.candidates.filter((c) => ids.has(c.id)).length;
+    if (count === 0) return [];
+    return [count > 1 ? `${PROVIDER_LABELS[r.provider]} ×${count}` : PROVIDER_LABELS[r.provider]];
+  });
+  return parts.length > 0 ? `Identical results: ${parts.join(', ')}` : null;
+}
+
 /** Provider search workspace with live status chips, YTM video matching, and candidate layer inspection. */
 export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
   const searchState = useStore(searchStore, (s) => s.byTrackId[track.id]);
   const allProviders = useStore(uiStore, (s) => s.settings.providers);
   const results = searchState?.results;
-  // Sources with lyrics come first, then switched-on ones, then the rest; priority order within each.
-  // ytmusic-search only links videos and is never a lyric source, so it gets no chip.
-  const chipProviders = useMemo(() => {
-    const group = (id: ProviderId, enabled: boolean): number => {
-      if (!enabled || isComingSoon(id)) return 2;
-      return results?.some((r) => r.provider === id && r.ok && r.candidates.length > 0) ? 0 : 1;
+  // Switched-on sources with lyrics come first, keeping priority order; switched-off ones are
+  // kept apart. ytmusic-search only links videos and Musixmatch is not available yet.
+  const { enabledProviders, disabledProviders } = useMemo(() => {
+    const listed = allProviders.filter((p) => p.id !== 'ytmusic-search' && !isComingSoon(p.id));
+    const rank = (id: ProviderId): number =>
+      results?.some((r) => r.provider === id && r.ok && r.candidates.length > 0) ? 0 : 1;
+    return {
+      enabledProviders: listed.filter((p) => p.enabled).sort((a, b) => rank(a.id) - rank(b.id)),
+      disabledProviders: listed.filter((p) => !p.enabled),
     };
-    return allProviders
-      .filter((p) => p.id !== 'ytmusic-search')
-      .sort((a, b) => group(a.id, a.enabled) - group(b.id, b.enabled));
   }, [allProviders, results]);
   const notOnYtMusic = useStore(searchStore, (s) => Boolean(s.notOnYtMusic?.[track.id]));
 
@@ -301,6 +316,76 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
     setStudioMode('timeline');
   };
 
+  const renderChip = (prov: ProviderConfig): ReactNode => {
+    const enabled = prov.enabled;
+    const res = enabled ? searchState?.results.find((r) => r.provider === prov.id) : undefined;
+    const retrying = searchState?.retryingProvider;
+    const isRunning = Boolean(
+      enabled && searchState?.searching && (retrying ? retrying === prov.id : !res),
+    );
+    const neutralSkipped = Boolean(res?.skippedReason);
+    const failed = Boolean(res && !res.ok) && !neutralSkipped;
+    const hitCount = res?.ok ? res.candidates.length : 0;
+    const tooltip = providerChipTooltip(prov.id, res, {
+      enabled,
+      isRunning,
+      hasYoutubeVideoId: Boolean(track.youtubeVideoId),
+    });
+
+    return (
+      <div
+        key={prov.id}
+        title={tooltip}
+        data-testid={`provider-chip-${prov.id}`}
+        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 ${
+          !enabled
+            ? 'border-dashed border-[var(--border-subtle)] text-[var(--text-muted)]'
+            : failed
+              ? 'border-[var(--border-strong)] bg-[var(--status-error-soft)] text-[var(--status-error)]'
+              : hitCount > 0
+                ? 'border-[var(--border-subtle)] bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+        }`}
+      >
+        <button
+          type="button"
+          aria-pressed={prov.enabled}
+          aria-label={`${prov.enabled ? 'Disable' : 'Enable'} ${prov.id}`}
+          onClick={() => void handleToggleProvider(prov.id, prov.enabled)}
+          className="cursor-pointer hover:underline"
+        >
+          {prov.id}
+        </button>
+        {!prov.enabled && <span className="text-[10px]">disabled</span>}
+        {isRunning && <RefreshCw className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />}
+        {res?.ok && !neutralSkipped && <span className="font-mono text-[10px]">({hitCount})</span>}
+        {neutralSkipped && <span className="text-[10px] text-[var(--text-muted)]">skipped</span>}
+        {failed && !searchState?.searching && (
+          <button
+            type="button"
+            onClick={() =>
+              void retrySingleProviderSearch(track, prov.id, queryOverride.trim() || undefined)
+            }
+            title={res?.errorMessage ?? res?.errorCode ?? 'Retry'}
+            aria-label={`Retry ${prov.id}`}
+            className="ml-0.5 hover:underline"
+          >
+            Retry
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const withLyrics = enabledProviders.filter((p) =>
+    results?.some((r) => r.provider === p.id && r.ok && r.candidates.length > 0),
+  ).length;
+  const activeFilterCount =
+    Number(filters.likelyOnly) +
+    Number(filters.minLyricType !== 'any') +
+    Number(filters.layers !== 'any') +
+    (activeProviders?.size ?? 0);
+
   return (
     <section
       aria-label="Discover Lyrics"
@@ -392,142 +477,84 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
           )}
         </div>
 
-        {/* Provider Live Status Strip */}
-        {chipProviders.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            {chipProviders.map((prov) => {
-              const comingSoon = isComingSoon(prov.id);
-              const enabled = prov.enabled && !comingSoon;
-              const res = enabled
-                ? searchState?.results.find((r) => r.provider === prov.id)
-                : undefined;
-              const retrying = searchState?.retryingProvider;
-              const isRunning = Boolean(
-                enabled &&
-                  searchState?.searching &&
-                  (retrying ? retrying === prov.id : !res),
-              );
-              const neutralSkipped = Boolean(res?.skippedReason);
-              const failed = Boolean(res && !res.ok) && !neutralSkipped;
-              const hitCount = res?.ok ? res.candidates.length : 0;
-              const tooltip = providerChipTooltip(prov.id, res, {
-                enabled,
-                isRunning,
-                hasYoutubeVideoId: Boolean(track.youtubeVideoId),
-              });
-
-              return (
-                <div
-                  key={prov.id}
-                  title={tooltip}
-                  data-testid={`provider-chip-${prov.id}`}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
-                    !enabled
-                      ? 'border-dashed border-[var(--border-subtle)] text-[var(--text-muted)]'
-                      : failed
-                        ? 'border-[var(--border-strong)] bg-[var(--status-error-soft)] text-[var(--status-error)]'
-                        : hitCount > 0
-                          ? 'border-[var(--border-subtle)] bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                          : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
-                  }`}
-                >
-                  {isAlwaysOn(prov.id) || comingSoon ? (
-                    <span>{prov.id}</span>
-                  ) : (
-                    <button
-                      type="button"
-                      aria-pressed={prov.enabled}
-                      aria-label={`${prov.enabled ? 'Disable' : 'Enable'} ${prov.id}`}
-                      onClick={() => void handleToggleProvider(prov.id, prov.enabled)}
-                      className="cursor-pointer hover:underline"
-                    >
-                      {prov.id}
-                    </button>
-                  )}
-                  {comingSoon && <span className="text-[10px]">coming soon</span>}
-                  {!prov.enabled && !comingSoon && <span className="text-[10px]">disabled</span>}
-                  {isRunning && <RefreshCw className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />}
-                  {res?.ok && !neutralSkipped && (
-                    <span className="font-mono text-[10px]">({hitCount})</span>
-                  )}
-                  {neutralSkipped && (
-                    <span className="text-[10px] text-[var(--text-muted)]">skipped</span>
-                  )}
-                  {failed && !searchState?.searching && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void retrySingleProviderSearch(
-                          track,
-                          prov.id,
-                          queryOverride.trim() || undefined,
-                        )
-                      }
-                      title={res?.errorMessage ?? res?.errorCode ?? 'Retry'}
-                      aria-label={`Retry ${prov.id}`}
-                      className="ml-0.5 hover:underline"
-                    >
-                      Retry
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
+        <CollapsibleRow
+          id="discover.sources"
+          title="Sources"
+          summary={`${enabledProviders.length} on${results?.length ? `, ${withLyrics} with lyrics` : ''}${
+            disabledProviders.length ? `, ${disabledProviders.length} off` : ''
+          }`}
+        >
+          {enabledProviders.map(renderChip)}
+          {disabledProviders.length > 0 && (
+            <CollapsibleGroup
+              id="discover.sources.disabled"
+              label="Disabled"
+              note={String(disabledProviders.length)}
+              defaultOpen={false}
+            >
+              {disabledProviders.map(renderChip)}
+            </CollapsibleGroup>
+          )}
+        </CollapsibleRow>
 
         {merged.length > 0 && (
-          <div
-            role="group"
-            aria-label="Candidate filters"
-            className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px]"
-          >
-            <div className="flex flex-wrap items-center gap-1">
-              <FilterToggle
-                pressed={filters.likelyOnly}
-                onClick={() => setFilters((f) => ({ ...f, likelyOnly: !f.likelyOnly }))}
-              >
-                Likely only
-              </FilterToggle>
-            </div>
-            <div className="flex flex-wrap items-center gap-1">
-              {MIN_TYPE_OPTIONS.map(([value, label]) => (
+          <div role="group" aria-label="Candidate filters">
+            <CollapsibleRow
+              id="discover.filters"
+              title="Filters"
+              summary={
+                activeFilterCount > 0
+                  ? `${activeFilterCount} active, showing ${filtered.length} of ${merged.length}`
+                  : `None active, showing all ${merged.length}`
+              }
+            >
+              <CollapsibleGroup id="discover.filters.match" label="Match">
                 <FilterToggle
-                  key={value}
-                  pressed={filters.minLyricType === value}
-                  onClick={() => setFilters((f) => ({ ...f, minLyricType: value }))}
+                  pressed={filters.likelyOnly}
+                  onClick={() => setFilters((f) => ({ ...f, likelyOnly: !f.likelyOnly }))}
                 >
-                  {label}
+                  Likely only
                 </FilterToggle>
-              ))}
-            </div>
-            <div className="flex flex-wrap items-center gap-1">
-              {LAYER_OPTIONS.map(([value, label]) => (
-                <FilterToggle
-                  key={value}
-                  pressed={filters.layers === value}
-                  onClick={() =>
-                    setFilters((f) => ({ ...f, layers: f.layers === value ? 'any' : value }))
-                  }
-                >
-                  {label}
-                </FilterToggle>
-              ))}
-            </div>
-            {providerOptions.length > 1 && (
-              <div className="flex flex-wrap items-center gap-1">
-                {providerOptions.map((id) => (
+              </CollapsibleGroup>
+              <CollapsibleGroup id="discover.filters.timing" label="Timing">
+                {MIN_TYPE_OPTIONS.map(([value, label]) => (
                   <FilterToggle
-                    key={id}
-                    label={`Filter by ${id}`}
-                    pressed={Boolean(activeProviders?.has(id))}
-                    onClick={() => toggleFilterProvider(id)}
+                    key={value}
+                    pressed={filters.minLyricType === value}
+                    onClick={() => setFilters((f) => ({ ...f, minLyricType: value }))}
                   >
-                    {id}
+                    {label}
                   </FilterToggle>
                 ))}
-              </div>
-            )}
+              </CollapsibleGroup>
+              <CollapsibleGroup id="discover.filters.layers" label="Layers">
+                {LAYER_OPTIONS.map(([value, label]) => (
+                  <FilterToggle
+                    key={value}
+                    pressed={filters.layers === value}
+                    onClick={() =>
+                      setFilters((f) => ({ ...f, layers: f.layers === value ? 'any' : value }))
+                    }
+                  >
+                    {label}
+                  </FilterToggle>
+                ))}
+              </CollapsibleGroup>
+              {providerOptions.length > 1 && (
+                <CollapsibleGroup id="discover.filters.source" label="Source">
+                  {providerOptions.map((id) => (
+                    <FilterToggle
+                      key={id}
+                      label={`Filter by ${id}`}
+                      pressed={Boolean(activeProviders?.has(id))}
+                      onClick={() => toggleFilterProvider(id)}
+                    >
+                      {id}
+                    </FilterToggle>
+                  ))}
+                </CollapsibleGroup>
+              )}
+            </CollapsibleRow>
           </div>
         )}
 
@@ -692,7 +719,9 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
                     <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-medium text-[var(--text-primary)]">
                       {cand.attribution?.displayName ?? cand.provider}
                     </span>
-                    <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 uppercase font-mono text-[var(--accent)]">
+                    <span
+                      className={`rounded px-1.5 py-0.5 uppercase font-mono ${TYPE_BADGE_CLASS[cand.lyricType]}`}
+                    >
                       {cand.lyricType}
                     </span>
                     {cand.hasTranslation && (
@@ -714,6 +743,11 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
                       </span>
                     ))}
                   </div>
+                  {identicalNote(cand, results ?? []) && (
+                    <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                      {identicalNote(cand, results ?? [])}
+                    </div>
+                  )}
                 </div>
               );
             })

@@ -3,9 +3,13 @@ import {
   ArrowDown,
   ArrowUp,
   KeyRound,
+  Library,
+  ListOrdered,
   RotateCcw,
   Save,
   ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -25,14 +29,17 @@ import {
   updateAppSettings,
 } from '../../stores/uiStore';
 import { ConfirmDialog } from '../dialogs/ConfirmDialog';
+import { TYPE_BADGE_CLASS } from '../discover/typeBadge';
 import {
   FORMAT_LABELS,
-  isAlwaysOn,
   isComingSoon,
   PROVIDER_AVAILABILITY,
   PROVIDER_LABELS,
+  providerFormats,
   resolvePriorityOrder,
 } from '../providers/providerInfo';
+import { SettingsSection, Switch } from './controls';
+import { useSettingsSections } from './useSettingsSections';
 
 interface SecretFieldMeta {
   key: Exclude<SecretKeyName, 'ytMusicCookies'>;
@@ -40,6 +47,18 @@ interface SecretFieldMeta {
   hasKey: 'hasMusixmatchToken' | 'hasBoiduApiKey' | 'hasNeteaseCookie' | 'hasAiApiKey';
   placeholder: string;
 }
+
+const SAVE_MODE_LABELS: Record<SaveMode, string> = {
+  embedded: 'Embedded tag',
+  sidecar: '.lrc sidecar',
+  both: 'Tag and sidecar',
+};
+
+const THEME_LABELS: Record<ThemePreference, string> = {
+  dark: 'Graphite Dark',
+  light: 'Light',
+  system: 'Match Windows',
+};
 
 const SECRET_FIELDS: readonly SecretFieldMeta[] = [
   {
@@ -83,6 +102,7 @@ export function SettingsWorkspace() {
   const [ytmBusy, setYtmBusy] = useState(false);
   const [mxmBrowserBusy, setMxmBrowserBusy] = useState(false);
   const [neteaseBusy, setNeteaseBusy] = useState(false);
+  const sections = useSettingsSections();
 
   useEffect(() => {
     setBoiduBaseUrl(settings.boiduBaseUrl || 'https://api.betterlyrics.org');
@@ -96,25 +116,16 @@ export function SettingsWorkspace() {
 
   const priorityRows = resolvePriorityOrder(settings.priorityOrder, settings.providers);
   const switchedOn = new Set(
-    settings.providers
-      .filter((p) => isAlwaysOn(p.id) || (p.enabled && !isComingSoon(p.id)))
-      .map((p) => p.id),
+    settings.providers.filter((p) => p.enabled && !isComingSoon(p.id)).map((p) => p.id),
   );
   // Rows of switched-off sources keep their place but are not listed.
   const shownRows = priorityRows.filter((row) => switchedOn.has(row.provider));
-
-  /** The nearest row in that direction that is not pinned. */
-  const neighbor = (index: number, delta: -1 | 1) => {
-    for (let i = index + delta; i >= 0 && i < shownRows.length; i += delta) {
-      const row = shownRows[i];
-      if (row && !isAlwaysOn(row.provider)) return row;
-    }
-    return undefined;
-  };
+  const topRow = shownRows[0];
+  const savedKeys = SECRET_FIELDS.filter((field) => settings[field.hasKey]).length;
 
   const moveRow = (index: number, delta: -1 | 1): void => {
     const row = shownRows[index];
-    const other = neighbor(index, delta);
+    const other = shownRows[index + delta];
     if (!row || !other) return;
     const next = [...priorityRows];
     next[priorityRows.indexOf(row)] = other;
@@ -230,33 +241,41 @@ export function SettingsWorkspace() {
     <section
       aria-label="Settings"
       data-testid="workspace-settings"
-      className="h-full overflow-y-auto bg-[var(--bg-app)] p-6"
+      className="h-full overflow-y-auto bg-[var(--bg-app)]"
     >
-      <div className="mx-auto max-w-4xl space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h1 className="text-base font-semibold text-[var(--text-primary)]">Settings</h1>
-            <p className="text-xs text-[var(--text-secondary)]">
-              Configure audio tagging behavior, provider priority, encrypted secrets, and Stage defaults.
-            </p>
+      <div className="sticky top-0 z-20 border-b border-[var(--border-subtle)] bg-[var(--bg-app)] px-6 py-3">
+        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2">
+          <h1 className="text-base font-semibold text-[var(--text-primary)]">Settings</h1>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={sections.toggleAll}
+              className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              {sections.allOpen ? 'Collapse all' : 'Expand all'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmReset(true)}
+              data-testid="settings-reset-btn"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--status-error)]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Reset Defaults</span>
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setConfirmReset(true)}
-            data-testid="settings-reset-btn"
-            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--status-error)]"
-          >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Reset Defaults</span>
-          </button>
         </div>
+      </div>
 
-        {/* General & Tagging */}
-        <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-            Audio Tagging &amp; Playback
-          </h2>
-
+      <div className="mx-auto max-w-4xl space-y-3 p-6">
+        <SettingsSection
+          id="general"
+          icon={SlidersHorizontal}
+          title="Tagging & playback"
+          summary={`${SAVE_MODE_LABELS[settings.saveMode]} · ${THEME_LABELS[settings.theme]} · match within ${settings.durationToleranceSec}s`}
+          open={sections.open.general}
+          onToggle={() => sections.toggle('general')}
+        >
           <div className="grid gap-3 sm:grid-cols-2 text-xs">
             <label className="space-y-1">
               <span className="text-[var(--text-secondary)]">Default Save Mode</span>
@@ -319,101 +338,96 @@ export function SettingsWorkspace() {
             </label>
           </div>
 
-          <div className="grid gap-2 pt-1 sm:grid-cols-2 text-xs text-[var(--text-primary)]">
+          <div className="grid gap-2 border-t border-[var(--border-subtle)] pt-3 text-xs text-[var(--text-primary)] sm:grid-cols-2">
             <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
+              <Switch
                 checked={settings.keepWordTimestamps}
-                onChange={(e) =>
-                  void updateAppSettings({ keepWordTimestamps: e.target.checked })
-                }
-                className="accent-[var(--accent)]"
+                onChange={(checked) => void updateAppSettings({ keepWordTimestamps: checked })}
               />
               <span>Keep inline &lt;mm:ss.xx&gt; word timestamps</span>
             </label>
-
             <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
+              <Switch
                 checked={settings.includeLocalSidecar}
-                onChange={(e) =>
-                  void updateAppSettings({ includeLocalSidecar: e.target.checked })
-                }
-                className="accent-[var(--accent)]"
+                onChange={(checked) => void updateAppSettings({ includeLocalSidecar: checked })}
               />
               <span>Include local .lrc sidecars during search</span>
             </label>
-
             <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
+              <Switch
                 checked={settings.removeExtraLyricTags}
-                onChange={(e) =>
-                  void updateAppSettings({ removeExtraLyricTags: e.target.checked })
-                }
-                className="accent-[var(--accent)]"
+                onChange={(checked) => void updateAppSettings({ removeExtraLyricTags: checked })}
               />
               <span>Remove secondary USLT &amp; freeform LYRICS* atoms on save</span>
             </label>
-
             <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
+              <Switch
                 checked={settings.createBackupOnWrite}
-                onChange={(e) =>
-                  void updateAppSettings({ createBackupOnWrite: e.target.checked })
-                }
-                className="accent-[var(--accent)]"
+                onChange={(checked) => void updateAppSettings({ createBackupOnWrite: checked })}
               />
               <span>Create .bak backups before modifying audio tags</span>
             </label>
-
             <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
+              <Switch
                 checked={settings.useSecureDns}
-                onChange={(e) => void updateAppSettings({ useSecureDns: e.target.checked })}
-                className="accent-[var(--accent)]"
+                onChange={(checked) => void updateAppSettings({ useSecureDns: checked })}
               />
               <span>Use secure DNS (DoH) resolver for HTTPS requests</span>
             </label>
           </div>
-        </section>
+        </SettingsSection>
 
-        {/* Lyric Providers */}
-        <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-            Lyric Sources
-          </h2>
-
-          <div className="space-y-1.5">
+        <SettingsSection
+          id="sources"
+          icon={Library}
+          title="Lyric sources"
+          summary={`${switchedOn.size} switched on`}
+          open={sections.open.sources}
+          onToggle={() => sections.toggle('sources')}
+        >
+          <div className="grid gap-2 sm:grid-cols-2">
             {settings.providers.map((prov) => {
-              const locked = isAlwaysOn(prov.id) || isComingSoon(prov.id);
+              const comingSoon = isComingSoon(prov.id);
+              const on = prov.enabled && !comingSoon;
               return (
                 <div
                   key={prov.id}
                   data-testid={`provider-row-${prov.id}`}
-                  className="space-y-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-xs"
+                  className={`space-y-1.5 rounded-lg border bg-[var(--bg-input)] p-3 text-xs ${
+                    on
+                      ? 'border-[var(--border-strong)]'
+                      : 'border-dashed border-[var(--border-subtle)]'
+                  }`}
                 >
                   <label className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-                    <input
-                      type="checkbox"
-                      checked={isAlwaysOn(prov.id) || (prov.enabled && !isComingSoon(prov.id))}
-                      disabled={locked}
+                    <Switch
+                      checked={on}
+                      disabled={comingSoon}
+                      label={`Enable ${prov.id}`}
                       onChange={() => void toggleProvider(prov.id)}
-                      aria-label={`Enable ${prov.id}`}
-                      className="accent-[var(--accent)]"
                     />
-                    <span>{PROVIDER_LABELS[prov.id] ?? prov.id}</span>
-                    {locked && (
+                    <span className="min-w-0 flex-1 truncate">
+                      {PROVIDER_LABELS[prov.id] ?? prov.id}
+                    </span>
+                    {comingSoon && (
                       <span className="rounded border border-[var(--border-strong)] px-1.5 text-[10px] text-[var(--text-secondary)]">
-                        {isAlwaysOn(prov.id) ? 'Always on' : 'Coming soon'}
+                        Coming soon
                       </span>
                     )}
                   </label>
+                  <div className="flex flex-wrap gap-1">
+                    {providerFormats(prov.id).map((format) => (
+                      <span
+                        key={format}
+                        className={`rounded px-1.5 py-0.5 text-[10px] ${TYPE_BADGE_CLASS[format]}`}
+                      >
+                        {FORMAT_LABELS[format]}
+                      </span>
+                    ))}
+                  </div>
                   <p
-                    data-testid={isAlwaysOn(prov.id) ? 'limusic-privacy-note' : undefined}
-                    className="pl-6 text-[11px] text-[var(--text-secondary)]"
+                    data-testid={prov.id === 'limusic' ? 'limusic-privacy-note' : undefined}
+                    className="text-[11px] text-[var(--text-secondary)]"
                   >
                     {PROVIDER_AVAILABILITY[prov.id]}
                   </p>
@@ -421,18 +435,25 @@ export function SettingsWorkspace() {
               );
             })}
           </div>
-        </section>
+        </SettingsSection>
 
-        {/* Priority */}
-        <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-            Result Priority
-          </h2>
+        <SettingsSection
+          id="priority"
+          icon={ListOrdered}
+          title="Result priority"
+          summary={
+            topRow
+              ? `First: ${PROVIDER_LABELS[topRow.provider]}, ${FORMAT_LABELS[topRow.format].toLowerCase()}`
+              : 'No sources switched on'
+          }
+          open={sections.open.priority}
+          onToggle={() => sections.toggle('priority')}
+        >
           <p className="text-[11px] text-[var(--text-secondary)]">
             Among likely matches, the highest row wins. Only sources that are switched on are listed.
           </p>
 
-          <ol className="space-y-1">
+          <ol className="max-h-96 space-y-1 overflow-y-auto pr-1">
             {shownRows.map((row, index) => {
               const name = `${row.provider} ${FORMAT_LABELS[row.format].toLowerCase()}`;
               return (
@@ -445,12 +466,14 @@ export function SettingsWorkspace() {
                     {index + 1}
                   </span>
                   <span className="min-w-0 flex-1 truncate">{PROVIDER_LABELS[row.provider]}</span>
-                  <span className="text-[11px] text-[var(--text-secondary)]">
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] ${TYPE_BADGE_CLASS[row.format]}`}
+                  >
                     {FORMAT_LABELS[row.format]}
                   </span>
                   <button
                     type="button"
-                    disabled={isAlwaysOn(row.provider) || !neighbor(index, -1)}
+                    disabled={index === 0}
                     onClick={() => moveRow(index, -1)}
                     aria-label={`Move ${name} up`}
                     className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
@@ -459,7 +482,7 @@ export function SettingsWorkspace() {
                   </button>
                   <button
                     type="button"
-                    disabled={isAlwaysOn(row.provider) || !neighbor(index, 1)}
+                    disabled={index === shownRows.length - 1}
                     onClick={() => moveRow(index, 1)}
                     aria-label={`Move ${name} down`}
                     className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
@@ -470,15 +493,16 @@ export function SettingsWorkspace() {
               );
             })}
           </ol>
-        </section>
+        </SettingsSection>
 
-        {/* Encrypted Secrets & YouTube Music Sign-In */}
-        <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-            <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
-            <span>Encrypted Credentials &amp; Accounts</span>
-          </div>
-
+        <SettingsSection
+          id="accounts"
+          icon={KeyRound}
+          title="Accounts & keys"
+          summary={`YouTube Music ${settings.hasYtMusicCookies ? 'signed in' : 'signed out'} · ${savedKeys} of ${SECRET_FIELDS.length} keys saved`}
+          open={sections.open.accounts}
+          onToggle={() => sections.toggle('accounts')}
+        >
           <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -769,14 +793,16 @@ export function SettingsWorkspace() {
               );
             })}
           </div>
-        </section>
+        </SettingsSection>
 
-        {/* AI Endpoint Config */}
-        <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-            AI Translation &amp; Romanization Endpoint
-          </h2>
-
+        <SettingsSection
+          id="ai"
+          icon={Sparkles}
+          title="AI translation & romanization"
+          summary={`${settings.aiConfig.model} · ${settings.aiConfig.targetLanguage}`}
+          open={sections.open.ai}
+          onToggle={() => sections.toggle('ai')}
+        >
           <div className="grid gap-3 sm:grid-cols-3 text-xs">
             <label className="space-y-1">
               <span className="text-[var(--text-secondary)]">OpenAI-Compatible Base URL</span>
@@ -820,7 +846,7 @@ export function SettingsWorkspace() {
               <span>Save AI Settings</span>
             </button>
           </div>
-        </section>
+        </SettingsSection>
       </div>
 
       <ConfirmDialog

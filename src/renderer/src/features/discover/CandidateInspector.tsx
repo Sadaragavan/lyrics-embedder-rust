@@ -13,6 +13,8 @@ import {
   updateTrackLyrics,
 } from '../../stores/editorStore';
 import { addToast, setStudioMode } from '../../stores/uiStore';
+import { LyricsPreview } from './LyricsPreview';
+import { TYPE_BADGE_CLASS } from './typeBadge';
 
 export interface CandidateInspectorProps {
   track: TrackInfo;
@@ -97,7 +99,7 @@ export function CandidateInspector({ track, candidate }: CandidateInspectorProps
           <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-medium text-[var(--accent)]">
             {candidate.attribution?.displayName ?? candidate.provider}
           </span>
-          <span className="rounded bg-[var(--bg-elevated)] px-2 py-0.5 uppercase font-mono text-[var(--text-secondary)]">
+          <span className={`rounded px-2 py-0.5 uppercase font-mono ${TYPE_BADGE_CLASS[candidate.lyricType]}`}>
             {candidate.lyricType}
           </span>
           {candidate.durationDiffSec !== null && (
@@ -170,9 +172,7 @@ export function CandidateInspector({ track, candidate }: CandidateInspectorProps
       )}
 
       {/* Raw Preview */}
-      <pre className="flex-1 overflow-auto p-4 font-mono text-xs leading-6 text-[var(--text-primary)] whitespace-pre-wrap">
-        {activeCol?.rawLyrics ?? candidate.rawLyrics}
-      </pre>
+      <LyricsPreview raw={activeCol?.rawLyrics ?? candidate.rawLyrics} />
     </div>
   );
 }

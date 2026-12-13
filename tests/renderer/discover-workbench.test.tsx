@@ -98,6 +98,7 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
 
   afterEach(() => {
     cleanup();
+    window.localStorage.clear();
     editorStore.setState({
       sessionsByTrackId: {},
       draftsByTrackId: {},
@@ -395,9 +396,8 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
 
     await user.click(screen.getByTestId('search-lyrics-btn'));
 
-    const mxmChip = await screen.findByTestId('provider-chip-musixmatch');
-    expect(mxmChip.getAttribute('title')).toBe('Musixmatch is coming soon');
-    expect(screen.queryByRole('button', { name: 'Retry musixmatch' })).toBeNull();
+    await screen.findByRole('button', { name: 'Retry qqmusic' });
+    expect(screen.queryByTestId('provider-chip-musixmatch')).toBeNull();
 
     expect(screen.getByTestId('provider-chip-limusic').getAttribute('title')).toBe(
       'Needs a YouTube Music match (click Match on YouTube Music)',
@@ -519,6 +519,7 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
     render(<DiscoveryWorkspace track={makeTrack()} />);
 
     expect(screen.queryByTestId('provider-chip-ytmusic-search')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /^Disabled/ }));
     const disabledChip = screen.getByTestId('provider-chip-kugou');
     expect(disabledChip.getAttribute('title')).toBe('disabled — click to enable');
     expect(disabledChip.textContent).toContain('disabled');
