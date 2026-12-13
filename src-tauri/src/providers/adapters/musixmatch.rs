@@ -172,6 +172,16 @@ async fn signed_mxm_get(
                 continue;
             }
             let detail = refusal_detail(&resp.body, unsigned_url);
+            // A 403 that isn't API JSON comes from a server in front of the API, not from
+            // a token or signature check.
+            if resp.status == 403 && resp.json_value().is_err() {
+                return Err((
+                    ProviderErrorCode::Network,
+                    format!(
+                        "Musixmatch blocked the request (HTTP 403, {detail}). Signing in again is unlikely to help."
+                    ),
+                ));
+            }
             return Err((
                 ProviderErrorCode::AuthRequired,
                 format!(

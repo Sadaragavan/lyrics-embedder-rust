@@ -2828,9 +2828,17 @@ async fn test_musixmatch_refusal_reports_server_reason_without_token() {
     let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
     let ws_base = format!("{}/ws/1.1", server.base_url);
 
-    for (title, expected) in [
-        ("Hinted", "(HTTP 401, hint: captcha)"),
-        ("Echoed", "(HTTP 403, reply: <html> blocked request for [REDACTED] </html>)"),
+    for (title, expected_code, expected) in [
+        (
+            "Hinted",
+            ProviderErrorCode::AuthRequired,
+            "rejected usertoken or signature (HTTP 401, hint: captcha)",
+        ),
+        (
+            "Echoed",
+            ProviderErrorCode::Network,
+            "blocked the request (HTTP 403, reply: <html> blocked request for [REDACTED] </html>)",
+        ),
     ] {
         let query = ProviderSearchQuery {
             title: title.to_string(),
@@ -2853,7 +2861,7 @@ async fn test_musixmatch_refusal_reports_server_reason_without_token() {
         )
         .await
         .unwrap_err();
-        assert_eq!(code, ProviderErrorCode::AuthRequired, "{message}");
+        assert_eq!(code, expected_code, "{message}");
         assert!(message.contains(expected), "{message}");
         assert!(!message.contains(token), "{message}");
     }
