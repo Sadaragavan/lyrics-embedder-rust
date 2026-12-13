@@ -38,6 +38,19 @@ pub fn map_http_err(err: HttpError) -> (ProviderErrorCode, String) {
     (code, err.message)
 }
 
+/// For sources that some regions block: a connection that never gets through, or an HTTP
+/// 403/451, is reported as such so the app can switch the source off.
+pub fn map_regional_err(err: HttpError) -> (ProviderErrorCode, String) {
+    let blocked_here = !matches!(err.kind, HttpErrorKind::Blocked)
+        && (err.is_connect_or_dns_failure()
+            || matches!(err.kind, HttpErrorKind::Status(403 | 451)));
+    if blocked_here {
+        (ProviderErrorCode::RegionBlocked, err.message)
+    } else {
+        map_http_err(err)
+    }
+}
+
 pub async fn dispatch_provider(
     id: ProviderId,
     query: &ProviderSearchQuery,

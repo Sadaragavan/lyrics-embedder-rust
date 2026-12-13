@@ -1,10 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::lyrics::{clean_search_title, deduplicate_and_sort_candidates, split_artist_credits};
+use crate::lyrics::{
+    clean_search_title, deduplicate_and_sort_candidates, split_artist_credits, PriorityRanks,
+};
 use crate::persistence::ResolvedSecrets;
 use crate::types::{
     AppSettings, LocalSidecarCandidate, LyricType, ProviderErrorCode, ProviderId,
@@ -39,6 +41,15 @@ pub fn has_secret_for_provider(id: ProviderId, s: &ResolvedSecrets) -> bool {
         }
         _ => false,
     }
+}
+
+fn priority_ranks(settings: &AppSettings) -> PriorityRanks {
+    settings
+        .priority_order
+        .iter()
+        .enumerate()
+        .map(|(i, e)| ((e.provider, e.format), i as u32 + 1))
+        .collect()
 }
 
 fn rfind_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
@@ -405,12 +416,10 @@ pub fn merge_retry_result(
         c.raw_lyrics.trim().is_empty()
             || !blocked.contains(&crate::lyrics::compute_lyric_fingerprint(&c.raw_lyrics))
     });
-    let priority_map: HashMap<ProviderId, u32> =
-        settings.providers.iter().map(|p| (p.id, p.priority)).collect();
     // Existing entries go first so their accumulated `sources` survive deduplication.
     existing.extend(result.candidates.iter().cloned());
     RetryProviderSearchResponse {
-        merged_candidates: deduplicate_and_sort_candidates(existing, &priority_map),
+        merged_candidates: deduplicate_and_sort_candidates(existing, &priority_ranks(settings)),
         result,
     }
 }
@@ -545,10 +554,6 @@ where
         };
     }
 
-    let mut priority_map = HashMap::new();
-    for p in &cfg.settings.providers {
-        priority_map.insert(p.id, p.priority);
-    }
     let all_candidates: Vec<ProviderSearchCandidate> = results
         .iter()
         .filter(|r| r.ok)
@@ -558,7 +563,7 @@ where
                 || (c.provider != ProviderId::YtmusicSearch && c.lyric_type != LyricType::Empty)
         })
         .collect();
-    let merged = deduplicate_and_sort_candidates(all_candidates, &priority_map);
+    let merged = deduplicate_and_sort_candidates(all_candidates, &priority_ranks(&cfg.settings));
 
     SearchLyricsResponse {
         track_id: cfg.track_id,

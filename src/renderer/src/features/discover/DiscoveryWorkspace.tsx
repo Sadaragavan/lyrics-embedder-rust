@@ -24,6 +24,7 @@ import { upsertLibraryTrack } from '../../stores/libraryStore';
 import {
   blacklistCandidate,
   cancelTrackSearch,
+  markNotOnYtMusic,
   pruneProviderFromSearch,
   retrySingleProviderSearch,
   searchStore,
@@ -37,6 +38,7 @@ import {
   DEFAULT_CANDIDATE_FILTERS,
   type CandidateFilters,
 } from './candidateFilters';
+import { isAlwaysOn, isComingSoon } from '../providers/providerInfo';
 
 export interface DiscoveryWorkspaceProps {
   track: TrackInfo;
@@ -48,26 +50,25 @@ function providerChipTooltip(
   opts: {
     enabled: boolean;
     isRunning: boolean;
-    hasMusixmatchToken: boolean;
     hasYoutubeVideoId: boolean;
   },
 ): string {
+  if (isComingSoon(provider)) {
+    return 'Musixmatch is coming soon';
+  }
   if (!opts.enabled) {
     return 'disabled — click to enable';
-  }
-  if (
-    result?.skippedReason === 'token_required' ||
-    (provider === 'musixmatch' && !opts.hasMusixmatchToken)
-  ) {
-    return 'Sign in via Settings to enable Musixmatch';
   }
   if (
     result?.skippedReason === 'missing_ytm_video' ||
     (provider === 'limusic' && !opts.hasYoutubeVideoId)
   ) {
-    return 'Needs linked YTM video (click Link YTM Video)';
+    return 'Needs a YouTube Music match (click Match on YouTube Music)';
   }
   if (result && !result.ok) {
+    if (result.errorCode === 'region_blocked') {
+      return `${provider} could not be reached from your network or region.`;
+    }
     if (result.errorCode === 'timeout') {
       return `${provider} timed out — the host may be unreachable. Click Retry to try again.`;
     }
@@ -131,16 +132,29 @@ function FilterToggle({
 export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
   const searchState = useStore(searchStore, (s) => s.byTrackId[track.id]);
   const allProviders = useStore(uiStore, (s) => s.settings.providers);
-  const hasMusixmatchToken = useStore(uiStore, (s) => s.settings.hasMusixmatchToken);
+  const results = searchState?.results;
+  // Sources with lyrics come first, then switched-on ones, then the rest; priority order within each.
   // ytmusic-search only links videos and is never a lyric source, so it gets no chip.
-  const chipProviders = useMemo(
-    () => allProviders.filter((p) => p.id !== 'ytmusic-search'),
-    [allProviders],
-  );
+  const chipProviders = useMemo(() => {
+    const group = (id: ProviderId, enabled: boolean): number => {
+      if (!enabled || isComingSoon(id)) return 2;
+      return results?.some((r) => r.provider === id && r.ok && r.candidates.length > 0) ? 0 : 1;
+    };
+    return allProviders
+      .filter((p) => p.id !== 'ytmusic-search')
+      .sort((a, b) => group(a.id, a.enabled) - group(b.id, b.enabled));
+  }, [allProviders, results]);
+  const notOnYtMusic = useStore(searchStore, (s) => Boolean(s.notOnYtMusic?.[track.id]));
 
   const [queryOverride, setQueryOverride] = useState('');
   const [bypassCache, setBypassCache] = useState(false);
-  const [ytmCandidates, setYtmCandidates] = useState<ProviderSearchCandidate[]>([]);
+  const [ytmPicker, setYtmPicker] = useState<{
+    trackId: string;
+    candidates: ProviderSearchCandidate[];
+    /** Set when the Search button opened the list, so a search follows the choice. */
+    searchAfter: boolean;
+  } | null>(null);
+  const picker = ytmPicker?.trackId === track.id ? ytmPicker : null;
   const [ytmLoading, setYtmLoading] = useState(false);
 
   const merged = searchState?.mergedCandidates ?? [];
@@ -192,44 +206,77 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
     }
   };
 
-  const runSearch = (): void => {
-    void startTrackSearch(track, {
+  const searchNow = (target: TrackInfo = track): void => {
+    void startTrackSearch(target, {
       queryText: queryOverride.trim() || undefined,
       bypassCache,
     });
   };
 
-  const handleFindYtmMatch = async (): Promise<void> => {
+  const findYtmMatch = async (searchAfter: boolean): Promise<void> => {
     setYtmLoading(true);
+    setYtmPicker(null);
     try {
       const res = await getElectronApi().searchYtMusicVideoId(track.id, {
         title: queryOverride.trim() || track.metadata.title || track.fileName,
         artist: track.metadata.artist,
         durationSec: track.metadata.durationSec > 0 ? Math.round(track.metadata.durationSec) : undefined,
       });
-      setYtmCandidates(res.candidates);
-      if (res.candidates.length === 0) {
-        addToast('info', 'No YouTube Music video matches found');
+      if (res.candidates.length > 0) {
+        setYtmPicker({ trackId: track.id, candidates: res.candidates, searchAfter });
+        return;
       }
+      addToast('info', 'No YouTube Music video matches found');
     } catch (err) {
       addToast('error', 'YTM lookup failed', err instanceof Error ? err.message : String(err));
     } finally {
       setYtmLoading(false);
     }
+    // Nothing to choose from, so do not hold the search back.
+    if (searchAfter) searchNow();
+  };
+
+  const runSearch = (): void => {
+    if (ytmLoading) return;
+    const askForMatch =
+      !track.youtubeVideoId &&
+      !notOnYtMusic &&
+      allProviders.some((p) => p.id === 'limusic' && p.enabled);
+    if (askForMatch) {
+      void findYtmMatch(true);
+      return;
+    }
+    setYtmPicker(null);
+    searchNow();
+  };
+
+  const closePicker = (choice: 'close' | 'skip' | 'notListed'): void => {
+    const searchAfter = picker?.searchAfter;
+    setYtmPicker(null);
+    if (choice === 'notListed') markNotOnYtMusic(track.id);
+    if (searchAfter && choice !== 'close') searchNow();
   };
 
   const handleConfirmYtmVideo = async (cand: ProviderSearchCandidate): Promise<void> => {
     const vid = cand.videoId;
     if (!vid) return;
-    await getElectronApi().confirmYtMusicVideoId(track.id, vid, 'user');
-    upsertLibraryTrack({
+    const searchAfter = picker?.searchAfter;
+    try {
+      await getElectronApi().confirmYtMusicVideoId(track.id, vid, 'user');
+    } catch (err) {
+      addToast('error', 'Could not save the match', err instanceof Error ? err.message : String(err));
+      return;
+    }
+    const linked: TrackInfo = {
       ...track,
       youtubeVideoId: vid,
       youtubeMatchConfidence: 'sure',
       youtubeMatchConfirmed: 'user',
-    });
-    setYtmCandidates([]);
+    };
+    upsertLibraryTrack(linked);
+    setYtmPicker(null);
     addToast('success', 'Linked YouTube Music video', vid);
+    if (searchAfter) searchNow(linked);
   };
 
   const handleClearYtmVideo = async (): Promise<void> => {
@@ -304,6 +351,7 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
             <button
               type="button"
               onClick={runSearch}
+              disabled={ytmLoading}
               data-testid="search-lyrics-btn"
               className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--text-inverse)] hover:bg-[var(--accent-hover)]"
             >
@@ -314,19 +362,28 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
 
           <button
             type="button"
-            onClick={() => void handleFindYtmMatch()}
+            onClick={() => void findYtmMatch(false)}
             disabled={ytmLoading}
+            title={
+              track.youtubeVideoId
+                ? `Linked to YouTube Music video ${track.youtubeVideoId}. Limusic looks up lyrics by this ID, and Unison uses it for accuracy. Click to pick another.`
+                : 'Find this song on YouTube Music. Limusic needs the match to find lyrics, and it makes Unison more accurate.'
+            }
             className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
           >
             <Video className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
-            <span>{track.youtubeVideoId ? `YTM: ${track.youtubeVideoId}` : 'Link YTM Video'}</span>
+            <span>
+              {track.youtubeVideoId
+                ? `YouTube Music: ${track.youtubeVideoId}`
+                : 'Match on YouTube Music'}
+            </span>
           </button>
 
           {track.youtubeVideoId && (
             <button
               type="button"
               onClick={() => void handleClearYtmVideo()}
-              title="Clear linked YTM video ID"
+              title="Remove the YouTube Music match"
               aria-label="Clear YTM link"
               className="rounded p-1 text-[var(--text-muted)] hover:text-[var(--status-error)]"
             >
@@ -339,24 +396,23 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
         {chipProviders.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
             {chipProviders.map((prov) => {
-              const res = prov.enabled
+              const comingSoon = isComingSoon(prov.id);
+              const enabled = prov.enabled && !comingSoon;
+              const res = enabled
                 ? searchState?.results.find((r) => r.provider === prov.id)
                 : undefined;
               const retrying = searchState?.retryingProvider;
               const isRunning = Boolean(
-                prov.enabled &&
+                enabled &&
                   searchState?.searching &&
                   (retrying ? retrying === prov.id : !res),
               );
-              const neutralSkipped =
-                prov.enabled &&
-                (Boolean(res?.skippedReason) || (prov.id === 'musixmatch' && !hasMusixmatchToken));
+              const neutralSkipped = Boolean(res?.skippedReason);
               const failed = Boolean(res && !res.ok) && !neutralSkipped;
               const hitCount = res?.ok ? res.candidates.length : 0;
               const tooltip = providerChipTooltip(prov.id, res, {
-                enabled: prov.enabled,
+                enabled,
                 isRunning,
-                hasMusixmatchToken,
                 hasYoutubeVideoId: Boolean(track.youtubeVideoId),
               });
 
@@ -366,7 +422,7 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
                   title={tooltip}
                   data-testid={`provider-chip-${prov.id}`}
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
-                    !prov.enabled
+                    !enabled
                       ? 'border-dashed border-[var(--border-subtle)] text-[var(--text-muted)]'
                       : failed
                         ? 'border-[var(--border-strong)] bg-[var(--status-error-soft)] text-[var(--status-error)]'
@@ -375,16 +431,21 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
                           : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
                   }`}
                 >
-                  <button
-                    type="button"
-                    aria-pressed={prov.enabled}
-                    aria-label={`${prov.enabled ? 'Disable' : 'Enable'} ${prov.id}`}
-                    onClick={() => void handleToggleProvider(prov.id, prov.enabled)}
-                    className="cursor-pointer hover:underline"
-                  >
-                    {prov.id}
-                  </button>
-                  {!prov.enabled && <span className="text-[10px]">disabled</span>}
+                  {isAlwaysOn(prov.id) || comingSoon ? (
+                    <span>{prov.id}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-pressed={prov.enabled}
+                      aria-label={`${prov.enabled ? 'Disable' : 'Enable'} ${prov.id}`}
+                      onClick={() => void handleToggleProvider(prov.id, prov.enabled)}
+                      className="cursor-pointer hover:underline"
+                    >
+                      {prov.id}
+                    </button>
+                  )}
+                  {comingSoon && <span className="text-[10px]">coming soon</span>}
+                  {!prov.enabled && !comingSoon && <span className="text-[10px]">disabled</span>}
                   {isRunning && <RefreshCw className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />}
                   {res?.ok && !neutralSkipped && (
                     <span className="font-mono text-[10px]">({hitCount})</span>
@@ -471,20 +532,41 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
         )}
 
         {/* Optional YTM video match chooser */}
-        {ytmCandidates.length > 0 && (
+        {picker && (
           <div className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2.5 space-y-1.5">
             <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
               <span>Select YouTube Music match (improves Limusic &amp; Unison accuracy)</span>
-              <button
-                type="button"
-                onClick={() => setYtmCandidates([])}
-                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              >
-                Close
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => closePicker('notListed')}
+                  title="Search without a match and stop asking for this song until the app restarts"
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  Isn’t listed
+                </button>
+                {picker.searchAfter ? (
+                  <button
+                    type="button"
+                    onClick={() => closePicker('skip')}
+                    title="Search without a match this time"
+                    className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    Skip
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => closePicker('close')}
+                    className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    Close
+                  </button>
+                )}
+              </div>
             </div>
             <div className="grid gap-1 max-h-36 overflow-y-auto">
-              {ytmCandidates.map((c) => (
+              {picker.candidates.map((c) => (
                 <div
                   key={c.id}
                   className="flex items-center justify-between rounded bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"

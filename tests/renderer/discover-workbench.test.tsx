@@ -230,7 +230,7 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
       expect(screen.queryByTestId('candidate-card-cand-rm')).toBeNull();
     });
 
-    await user.click(screen.getByRole('button', { name: 'Link YTM Video' }));
+    await user.click(screen.getByRole('button', { name: 'Match on YouTube Music' }));
     await waitFor(() => {
       expect(screen.getByText('Select YouTube Music match (improves Limusic & Unison accuracy)')).toBeTruthy();
     });
@@ -396,11 +396,11 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
     await user.click(screen.getByTestId('search-lyrics-btn'));
 
     const mxmChip = await screen.findByTestId('provider-chip-musixmatch');
-    expect(mxmChip.getAttribute('title')).toBe('Sign in via Settings to enable Musixmatch');
+    expect(mxmChip.getAttribute('title')).toBe('Musixmatch is coming soon');
     expect(screen.queryByRole('button', { name: 'Retry musixmatch' })).toBeNull();
 
     expect(screen.getByTestId('provider-chip-limusic').getAttribute('title')).toBe(
-      'Needs linked YTM video (click Link YTM Video)',
+      'Needs a YouTube Music match (click Match on YouTube Music)',
     );
     expect(screen.getByTestId('provider-chip-kugou').getAttribute('title')).toBe(
       'kugou returned no matches for this track',
@@ -511,7 +511,7 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
       ...makeRendererDefaultSettings(),
       providers: [
         { id: 'lrclib', enabled: true, priority: 1 },
-        { id: 'limusic', enabled: false, priority: 2 },
+        { id: 'kugou', enabled: false, priority: 2 },
         { id: 'ytmusic-search', enabled: false, priority: 3 },
       ],
     });
@@ -519,11 +519,11 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
     render(<DiscoveryWorkspace track={makeTrack()} />);
 
     expect(screen.queryByTestId('provider-chip-ytmusic-search')).toBeNull();
-    const disabledChip = screen.getByTestId('provider-chip-limusic');
+    const disabledChip = screen.getByTestId('provider-chip-kugou');
     expect(disabledChip.getAttribute('title')).toBe('disabled — click to enable');
     expect(disabledChip.textContent).toContain('disabled');
     expect(
-      screen.getByRole('button', { name: 'Enable limusic' }).getAttribute('aria-pressed'),
+      screen.getByRole('button', { name: 'Enable kugou' }).getAttribute('aria-pressed'),
     ).toBe('false');
 
     await user.click(screen.getByTestId('search-lyrics-btn'));
@@ -542,7 +542,7 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
     });
     expect(uiStore.getState().settings.providers.map((p) => p.id)).toEqual([
       'lrclib',
-      'limusic',
+      'kugou',
       'ytmusic-search',
     ]);
     expect(screen.queryByRole('button', { name: 'Retry lrclib' })).toBeNull();

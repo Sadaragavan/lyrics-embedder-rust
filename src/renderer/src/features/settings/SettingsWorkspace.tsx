@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 import type {
   LyricTextSize,
-  ProviderId,
   SaveMode,
   SecretKeyName,
   ThemePreference,
@@ -21,11 +20,19 @@ import {
   addToast,
   setSettingsSnapshot,
   uiStore,
-  patchProviders,
+  patchPriorityOrder,
   toggleProvider,
   updateAppSettings,
 } from '../../stores/uiStore';
 import { ConfirmDialog } from '../dialogs/ConfirmDialog';
+import {
+  FORMAT_LABELS,
+  isAlwaysOn,
+  isComingSoon,
+  PROVIDER_AVAILABILITY,
+  PROVIDER_LABELS,
+  resolvePriorityOrder,
+} from '../providers/providerInfo';
 
 interface SecretFieldMeta {
   key: Exclude<SecretKeyName, 'ytMusicCookies'>;
@@ -61,20 +68,6 @@ const SECRET_FIELDS: readonly SecretFieldMeta[] = [
   },
 ];
 
-const PROVIDER_LABELS: Record<ProviderId, string> = {
-  limusic: 'Limusic (Word & Multi-layer)',
-  lrclib: 'LRCLIB (Synced & Plain)',
-  boidu: 'Boidu Lyrics',
-  unison: 'Unison',
-  lyricsplus: 'LyricsPlus',
-  netease: 'NetEase Cloud Music (YRC/LRC)',
-  qqmusic: 'QQ Music (QRC/LRC)',
-  kugou: 'Kugou (KRC/LRC)',
-  musixmatch: 'Musixmatch',
-  'ytmusic-lyrics': 'YouTube Music Lyrics',
-  'ytmusic-search': 'YouTube Music Video Search',
-};
-
 /** Settings workspace covering tagging, providers (with Limusic disclosure), encrypted secrets, AI, and reset. */
 export function SettingsWorkspace() {
   const settings = useStore(uiStore, (s) => s.settings);
@@ -101,14 +94,32 @@ export function SettingsWorkspace() {
     setAiLang(settings.aiConfig.targetLanguage);
   }, [settings.aiConfig.baseUrl, settings.aiConfig.model, settings.aiConfig.targetLanguage]);
 
-  const moveProvider = (index: number, delta: -1 | 1): void => {
-    const target = index + delta;
-    if (target < 0 || target >= settings.providers.length) return;
-    const copy = [...settings.providers];
-    const [item] = copy.splice(index, 1);
-    if (!item) return;
-    copy.splice(target, 0, item);
-    void patchProviders(copy);
+  const priorityRows = resolvePriorityOrder(settings.priorityOrder, settings.providers);
+  const switchedOn = new Set(
+    settings.providers
+      .filter((p) => isAlwaysOn(p.id) || (p.enabled && !isComingSoon(p.id)))
+      .map((p) => p.id),
+  );
+  // Rows of switched-off sources keep their place but are not listed.
+  const shownRows = priorityRows.filter((row) => switchedOn.has(row.provider));
+
+  /** The nearest row in that direction that is not pinned. */
+  const neighbor = (index: number, delta: -1 | 1) => {
+    for (let i = index + delta; i >= 0 && i < shownRows.length; i += delta) {
+      const row = shownRows[i];
+      if (row && !isAlwaysOn(row.provider)) return row;
+    }
+    return undefined;
+  };
+
+  const moveRow = (index: number, delta: -1 | 1): void => {
+    const row = shownRows[index];
+    const other = neighbor(index, delta);
+    if (!row || !other) return;
+    const next = [...priorityRows];
+    next[priorityRows.indexOf(row)] = other;
+    next[priorityRows.indexOf(other)] = row;
+    void patchPriorityOrder(next);
   };
 
   const handleSaveSecret = async (key: SecretFieldMeta['key']): Promise<void> => {
@@ -372,64 +383,93 @@ export function SettingsWorkspace() {
         {/* Lyric Providers */}
         <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
           <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-            Lyric Providers &amp; Priority
+            Lyric Sources
           </h2>
 
           <div className="space-y-1.5">
-            {settings.providers.map((prov, index) => (
-              <div
-                key={prov.id}
-                data-testid={`provider-row-${prov.id}`}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-xs"
-              >
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <label className="flex items-center gap-2 font-medium text-[var(--text-primary)] cursor-pointer">
+            {settings.providers.map((prov) => {
+              const locked = isAlwaysOn(prov.id) || isComingSoon(prov.id);
+              return (
+                <div
+                  key={prov.id}
+                  data-testid={`provider-row-${prov.id}`}
+                  className="space-y-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-xs"
+                >
+                  <label className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
                     <input
                       type="checkbox"
-                      checked={prov.enabled}
+                      checked={isAlwaysOn(prov.id) || (prov.enabled && !isComingSoon(prov.id))}
+                      disabled={locked}
                       onChange={() => void toggleProvider(prov.id)}
                       aria-label={`Enable ${prov.id}`}
                       className="accent-[var(--accent)]"
                     />
                     <span>{PROVIDER_LABELS[prov.id] ?? prov.id}</span>
-                    <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                      #{index + 1}
-                    </span>
+                    {locked && (
+                      <span className="rounded border border-[var(--border-strong)] px-1.5 text-[10px] text-[var(--text-secondary)]">
+                        {isAlwaysOn(prov.id) ? 'Always on' : 'Coming soon'}
+                      </span>
+                    )}
                   </label>
-                  {prov.id === 'limusic' && (
-                    <p
-                      data-testid="limusic-privacy-note"
-                      className="pl-6 text-[11px] text-[var(--text-secondary)]"
-                    >
-                      Disabled by default — needs a YouTube Music match. Each lookup sends video ID,
-                      title, artist, and length (GET lookup-only).
-                    </p>
-                  )}
+                  <p
+                    data-testid={isAlwaysOn(prov.id) ? 'limusic-privacy-note' : undefined}
+                    className="pl-6 text-[11px] text-[var(--text-secondary)]"
+                  >
+                    {PROVIDER_AVAILABILITY[prov.id]}
+                  </p>
                 </div>
+              );
+            })}
+          </div>
+        </section>
 
-                <div className="flex items-center gap-1">
+        {/* Priority */}
+        <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+            Result Priority
+          </h2>
+          <p className="text-[11px] text-[var(--text-secondary)]">
+            Among likely matches, the highest row wins. Only sources that are switched on are listed.
+          </p>
+
+          <ol className="space-y-1">
+            {shownRows.map((row, index) => {
+              const name = `${row.provider} ${FORMAT_LABELS[row.format].toLowerCase()}`;
+              return (
+                <li
+                  key={`${row.provider}-${row.format}`}
+                  data-testid={`priority-row-${row.provider}-${row.format}`}
+                  className="flex items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1 text-xs text-[var(--text-primary)]"
+                >
+                  <span className="w-6 font-mono text-[10px] text-[var(--text-muted)]">
+                    {index + 1}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{PROVIDER_LABELS[row.provider]}</span>
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    {FORMAT_LABELS[row.format]}
+                  </span>
                   <button
                     type="button"
-                    disabled={index === 0}
-                    onClick={() => moveProvider(index, -1)}
-                    aria-label={`Move ${prov.id} up`}
+                    disabled={isAlwaysOn(row.provider) || !neighbor(index, -1)}
+                    onClick={() => moveRow(index, -1)}
+                    aria-label={`Move ${name} up`}
                     className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
                   >
                     <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                   <button
                     type="button"
-                    disabled={index === settings.providers.length - 1}
-                    onClick={() => moveProvider(index, 1)}
-                    aria-label={`Move ${prov.id} down`}
+                    disabled={isAlwaysOn(row.provider) || !neighbor(index, 1)}
+                    onClick={() => moveRow(index, 1)}
+                    aria-label={`Move ${name} down`}
                     className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
                   >
                     <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
-                </div>
-              </div>
-            ))}
-          </div>
+                </li>
+              );
+            })}
+          </ol>
         </section>
 
         {/* Encrypted Secrets & YouTube Music Sign-In */}
@@ -634,6 +674,7 @@ export function SettingsWorkspace() {
                   {field.key === 'musixmatchToken' && (
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
                       <span className="text-[11px] text-[var(--text-secondary)]">
+                        Musixmatch search is coming soon; signing in has no effect yet.
                         Sign in on www.musixmatch.com via Browser Sign-In (prefers mxm-com-v1.0) or
                         paste a usertoken / musixmatchUserToken cookie value above.
                       </span>

@@ -220,9 +220,7 @@ pub async fn search(
         }
     }
 
-    let mut pmap = std::collections::HashMap::new();
-    pmap.insert(ProviderId::Lrclib, 1);
-    let deduped = deduplicate_and_sort_candidates(candidates, &pmap);
+    let deduped = deduplicate_and_sort_candidates(candidates, &Default::default());
     let any_lyrics = !deduped.is_empty();
     Ok((deduped, instrumental && !any_lyrics))
 }

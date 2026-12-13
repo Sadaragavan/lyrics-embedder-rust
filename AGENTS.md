@@ -34,7 +34,7 @@ Tauri v2 + Rust + React 19 + TypeScript + Tailwind CSS v4 Windows desktop applic
 - Alignment engine margins: trailing words move down when `startMs - lagMs >= next.primaryTimeMs - 150`; leading words move up only when `startMs - lagMs < row.primaryTimeMs - 500`; median-lag compensation; default tolerance `300 ms`.
 - The Alignment Workbench always opens before applying a candidate as `translation` or `romanization`, even for a perfect match (`"Looks right, apply"`), and is reopenable via column header `"Align"`. Applying is one undoable step.
 - Stage view follows the Better Lyrics / `ytm-rs` layout: left-aligned, bold, line-height `1.333`, inactive lines opacity `0.3`, scale `0.95` + blur, active line anchored at `37%` height, romanization ~`53%` & translation ~`67%`, `♪` break markers, sung word lift/glow respecting `prefers-reduced-motion` and Look settings.
-- Limusic lookups are GET-only (`LyricsEmbedder4/0.1.0 (lookup-only)`), disabled by default, require a valid confirmed YouTube video ID (`[A-Za-z0-9_-]{1,32}`), and Settings must note `"needs a YouTube Music match"` and what each lookup sends (`video ID, title, artist, and length`).
+- Limusic lookups are GET-only (`LyricsEmbedder4/0.1.0 (lookup-only)`), always enabled and ranked first within each lyric format, require a valid confirmed YouTube video ID (`[A-Za-z0-9_-]{1,32}`), and Settings must note `"needs a YouTube Music match"` and what each lookup sends (`video ID, title, artist, and length`).
 
 ## Reference Repository Rules
 

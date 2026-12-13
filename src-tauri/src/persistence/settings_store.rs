@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 use crate::types::{
-    AiSettings, AppSettings, LyricTextSize, PlayerLookConfig, ProviderConfig, ProviderId,
-    SaveMode, ThemePreference,
+    AiSettings, AppSettings, LyricTextSize, LyricType, PlayerLookConfig, PriorityEntry,
+    ProviderConfig, ProviderId, SaveMode, ThemePreference,
 };
 
 use super::atomic_fs::{atomic_write_json, read_json_or_default};
@@ -17,23 +17,75 @@ pub const DEFAULT_PROVIDER_ORDER: &[ProviderId] = &[
     ProviderId::Boidu,
     ProviderId::Qqmusic,
     ProviderId::Kugou,
-    ProviderId::Musixmatch,
     ProviderId::Unison,
     ProviderId::Lrclib,
     ProviderId::YtmusicLyrics,
+    ProviderId::Musixmatch,
     ProviderId::YtmusicSearch,
 ];
+
+/// Settings files older than this get the current priority list and source switches once.
+pub const SETTINGS_VERSION: u32 = 2;
+
+const PRIORITY_FORMATS: [LyricType; 3] = [LyricType::Word, LyricType::Synced, LyricType::Plain];
+
+/// Whether `id` can return lyrics in `format`.
+fn provider_has_format(id: ProviderId, format: LyricType) -> bool {
+    match format {
+        LyricType::Word => !matches!(
+            id,
+            ProviderId::Lrclib | ProviderId::YtmusicLyrics | ProviderId::YtmusicSearch
+        ),
+        LyricType::Synced => id != ProviderId::YtmusicSearch,
+        LyricType::Plain => !matches!(
+            id,
+            ProviderId::Lyricsplus | ProviderId::Boidu | ProviderId::YtmusicSearch
+        ),
+        LyricType::Empty => false,
+    }
+}
+
+/// Every word-by-word source first, then every synced one, then plain text.
+pub fn default_priority_order() -> Vec<PriorityEntry> {
+    PRIORITY_FORMATS
+        .iter()
+        .flat_map(|&format| {
+            DEFAULT_PROVIDER_ORDER
+                .iter()
+                .filter(move |&&id| provider_has_format(id, format))
+                .map(move |&provider| PriorityEntry { provider, format })
+        })
+        .collect()
+}
+
+/// Drops unsupported or repeated rows, adds missing ones, and keeps each Limusic row ahead of
+/// every other row of the same format.
+fn normalize_priority_order(order: &[PriorityEntry]) -> Vec<PriorityEntry> {
+    let mut seen = HashSet::new();
+    let mut rows: Vec<PriorityEntry> = order
+        .iter()
+        .chain(default_priority_order().iter())
+        .copied()
+        .filter(|e| e.provider != ProviderId::Limusic)
+        .filter(|e| provider_has_format(e.provider, e.format) && seen.insert(*e))
+        .collect();
+    for format in PRIORITY_FORMATS {
+        let at = rows.iter().position(|e| e.format == format).unwrap_or(rows.len());
+        rows.insert(
+            at,
+            PriorityEntry {
+                provider: ProviderId::Limusic,
+                format,
+            },
+        );
+    }
+    rows
+}
 
 pub const DEFAULT_BOIDU_BASE_URL: &str = "https://api.betterlyrics.org";
 
 pub fn default_provider_enabled(id: ProviderId) -> bool {
-    !matches!(
-        id,
-        ProviderId::Limusic
-            | ProviderId::YtmusicSearch
-            | ProviderId::Qqmusic
-            | ProviderId::Netease
-    )
+    !matches!(id, ProviderId::Musixmatch | ProviderId::YtmusicSearch)
 }
 
 pub fn validate_ai_base_url(raw_url: &str) -> Option<String> {
@@ -113,6 +165,8 @@ pub fn create_default_settings() -> AppSettings {
         theme: ThemePreference::Dark,
         player_look: PlayerLookConfig::default(),
         providers: create_default_providers(),
+        priority_order: default_priority_order(),
+        settings_version: SETTINGS_VERSION,
         has_musixmatch_token: false,
         has_boidu_api_key: false,
         boidu_base_url: DEFAULT_BOIDU_BASE_URL.to_string(),
@@ -159,6 +213,28 @@ pub fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
             });
         }
     }
+    let outdated = settings.settings_version < SETTINGS_VERSION;
+    if outdated {
+        settings.priority_order.clear();
+        settings.settings_version = SETTINGS_VERSION;
+    }
+    settings.priority_order = normalize_priority_order(&settings.priority_order);
+    for p in &mut normalized_providers {
+        match p.id {
+            // Limusic is always on; Musixmatch stays off until it works again.
+            ProviderId::Limusic => p.enabled = true,
+            ProviderId::Musixmatch => p.enabled = false,
+            ProviderId::Netease | ProviderId::Qqmusic if outdated => p.enabled = true,
+            _ => {}
+        }
+    }
+    normalized_providers.sort_by_key(|p| {
+        settings
+            .priority_order
+            .iter()
+            .position(|e| e.provider == p.id)
+            .unwrap_or(usize::MAX)
+    });
     for (idx, p) in normalized_providers.iter_mut().enumerate() {
         p.priority = (idx + 1) as u32;
     }

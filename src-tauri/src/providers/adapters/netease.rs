@@ -16,7 +16,7 @@ use crate::types::{
     ProviderSearchQuery,
 };
 
-use super::{env_endpoint, map_http_err, ProviderResult};
+use super::{env_endpoint, map_regional_err, ProviderResult};
 
 const NETEASE_SEARCH_URL: &str = "https://interface3.music.163.com/eapi/cloudsearch/pc";
 const NETEASE_LYRIC_URL: &str = "https://interface3.music.163.com/eapi/song/lyric/v1";
@@ -177,8 +177,8 @@ async fn fallback_search(
     let resp = http
         .get_bytes(&url, headers, 8_000)
         .await
-        .map_err(map_http_err)?;
-    let val = decode_reply(resp).map_err(map_http_err)?;
+        .map_err(map_regional_err)?;
+    let val = decode_reply(resp).map_err(map_regional_err)?;
     if !code_ok(&val) {
         return Err(rejected_error(&val));
     }
@@ -245,8 +245,8 @@ pub async fn search(
             8_000,
         )
         .await
-        .map_err(map_http_err)?;
-    let search_val = decode_reply(search_resp).map_err(map_http_err)?;
+        .map_err(map_regional_err)?;
+    let search_val = decode_reply(search_resp).map_err(map_regional_err)?;
 
     let primary_rejected = !code_ok(&search_val);
     let mut songs: Vec<Value> = search_val["result"]["songs"]
@@ -303,17 +303,17 @@ pub async fn search(
                 }
                 Err(e) => {
                     if must_fail_fast(&e) {
-                        return Err(map_http_err(e));
+                        return Err(map_regional_err(e));
                     }
-                    lyric_error = Some(map_http_err(e));
+                    lyric_error = Some(map_regional_err(e));
                     None
                 }
             },
             Err(e) => {
                 if must_fail_fast(&e) {
-                    return Err(map_http_err(e));
+                    return Err(map_regional_err(e));
                 }
-                lyric_error = Some(map_http_err(e));
+                lyric_error = Some(map_regional_err(e));
                 None
             }
         };

@@ -78,6 +78,7 @@ export type ProviderErrorCode =
   | 'rate_limited'
   | 'auth_required'
   | 'captcha_blocked'
+  | 'region_blocked'
   | 'not_supported'
   | 'parse_error'
   | 'unknown'

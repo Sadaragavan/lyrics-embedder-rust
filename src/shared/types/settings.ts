@@ -1,4 +1,4 @@
-import type { ProviderConfig } from './provider';
+import type { ProviderConfig, ProviderId } from './provider';
 
 export type SaveMode = 'embedded' | 'sidecar' | 'both';
 
@@ -57,6 +57,14 @@ export interface AiTransformResult {
   lines: AiTransformLineOutput[];
 }
 
+export type PriorityFormat = 'word' | 'synced' | 'plain';
+
+/** One row of the priority list: a source and one lyric format it can return. */
+export interface PriorityEntry {
+  provider: ProviderId;
+  format: PriorityFormat;
+}
+
 export interface AppSettings {
   saveMode: SaveMode;
   keepWordTimestamps: boolean;
@@ -69,6 +77,9 @@ export interface AppSettings {
   theme: ThemePreference;
   playerLook: PlayerLookConfig;
   providers: ProviderConfig[];
+  /** Ranked source and format rows, best first. */
+  priorityOrder?: PriorityEntry[];
+  settingsVersion?: number;
   hasMusixmatchToken: boolean;
   hasBoiduApiKey: boolean;
   boiduBaseUrl: string;

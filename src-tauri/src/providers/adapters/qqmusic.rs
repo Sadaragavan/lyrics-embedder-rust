@@ -15,7 +15,7 @@ use crate::types::{
     ProviderSearchQuery,
 };
 
-use super::{env_endpoint, map_http_err, ProviderResult};
+use super::{env_endpoint, map_regional_err, ProviderResult};
 
 const QQ_MUSICU_URL: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
 const QQ_FALLBACK_MUSICU_URL: &str = "https://c.y.qq.com/cgi-bin/musicu.fcg";
@@ -397,9 +397,9 @@ pub async fn search(
         }
         Err(e) => {
             if must_fail_fast(&e) {
-                return Err(map_http_err(e));
+                return Err(map_regional_err(e));
             }
-            pending_error = Some(map_http_err(e));
+            pending_error = Some(map_regional_err(e));
             Value::Null
         }
     };
@@ -415,9 +415,9 @@ pub async fn search(
             }
             Err(e) => {
                 if must_fail_fast(&e) {
-                    return Err(map_http_err(e));
+                    return Err(map_regional_err(e));
                 }
-                pending_error = Some(map_http_err(e));
+                pending_error = Some(map_regional_err(e));
                 Vec::new()
             }
         };
@@ -425,7 +425,7 @@ pub async fn search(
     if songs.is_empty() {
         songs = legacy_fallback_search(&keyword, http)
             .await
-            .map_err(map_http_err)?;
+            .map_err(map_regional_err)?;
     }
     if songs.is_empty() {
         if let Some(err) = pending_error {
@@ -461,9 +461,9 @@ pub async fn search(
             Ok(None) => continue,
             Err(e) => {
                 if must_fail_fast(&e) {
-                    return Err(map_http_err(e));
+                    return Err(map_regional_err(e));
                 }
-                lyric_error = Some(map_http_err(e));
+                lyric_error = Some(map_regional_err(e));
                 continue;
             }
         };

@@ -270,21 +270,29 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
     const user = userEvent.setup();
     render(<SettingsWorkspace />);
 
-    // Change H: Limusic disabled by default & explicit privacy disclosure.
+    // Limusic is always on, with its explicit privacy disclosure.
     const limusicCheckbox = screen.getByLabelText('Enable limusic') as HTMLInputElement;
-    expect(limusicCheckbox.checked).toBe(false);
+    expect(limusicCheckbox.checked).toBe(true);
+    expect(limusicCheckbox.disabled).toBe(true);
     const limusicNote = screen.getByTestId('limusic-privacy-note').textContent ?? '';
     expect(limusicNote).toContain('needs a YouTube Music match');
     expect(limusicNote).toContain('video ID, title, artist, and length');
 
-    // Reorder provider priority (move limusic up to #1).
-    await user.click(screen.getByRole('button', { name: 'Move limusic up' }));
+    // Reorder source and format rows; Limusic rows stay pinned.
+    const limusicUp = screen.getByRole('button', { name: 'Move limusic word-by-word up' });
+    expect((limusicUp as HTMLButtonElement).disabled).toBe(true);
+    await user.click(screen.getByRole('button', { name: 'Move netease synced up' }));
     await waitFor(() => {
       expect(api.updateSettings).toHaveBeenCalledWith({
-        providers: [
-          { id: 'limusic', enabled: false, priority: 1 },
-          { id: 'lrclib', enabled: true, priority: 2 },
-          { id: 'netease', enabled: true, priority: 3 },
+        priorityOrder: [
+          { provider: 'limusic', format: 'word' },
+          { provider: 'netease', format: 'word' },
+          { provider: 'limusic', format: 'synced' },
+          { provider: 'netease', format: 'synced' },
+          { provider: 'lrclib', format: 'synced' },
+          { provider: 'limusic', format: 'plain' },
+          { provider: 'lrclib', format: 'plain' },
+          { provider: 'netease', format: 'plain' },
         ],
       });
     });

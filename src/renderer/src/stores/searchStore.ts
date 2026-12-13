@@ -9,7 +9,8 @@ import type {
 } from '../../../shared/types';
 import { getElectronApi } from '../services/electronBridge';
 import { createStore } from './createStore';
-import { addToast } from './uiStore';
+import { isRegional, PROVIDER_LABELS } from '../features/providers/providerInfo';
+import { addToast, toggleProvider, uiStore } from './uiStore';
 
 export interface TrackSearchState {
   trackId: string;
@@ -26,6 +27,8 @@ export interface TrackSearchState {
 
 export interface SearchStoreState {
   byTrackId: Record<string, TrackSearchState>;
+  /** Tracks the user marked as missing from YouTube Music; kept until the app restarts. */
+  notOnYtMusic?: Record<string, true>;
 }
 
 export const searchStore = createStore<SearchStoreState>({
@@ -70,6 +73,36 @@ export function buildTrackSearchQuery(track: TrackInfo, queryText?: string): Pro
     ...(track.youtubeVideoId ? { youtubeVideoId: track.youtubeVideoId } : {}),
     ...(track.youtubeMatchConfidence ? { youtubeMatchConfidence: track.youtubeMatchConfidence } : {}),
   };
+}
+
+export function markNotOnYtMusic(trackId: string): void {
+  searchStore.setState((s) => ({
+    ...s,
+    notOnYtMusic: { ...s.notOnYtMusic, [trackId]: true },
+  }));
+}
+
+/**
+ * Switches off a region-limited source that could not be reached. Another source must have
+ * answered over the network in the same search, so that being offline disables nothing.
+ */
+async function disableRegionBlocked(results: readonly ProviderSearchResult[]): Promise<void> {
+  const blocked = results.filter(
+    (r) => !r.ok && r.errorCode === 'region_blocked' && isRegional(r.provider),
+  );
+  // A cached answer returns instantly and says nothing about the connection.
+  const online = results.some((r) => r.ok && !r.skippedReason && r.elapsedMs > 5);
+  if (!online) return;
+  for (const { provider } of blocked) {
+    const config = uiStore.getState().settings.providers.find((p) => p.id === provider);
+    if (!config?.enabled) continue;
+    await toggleProvider(provider);
+    addToast(
+      'info',
+      `${PROVIDER_LABELS[provider]} switched off`,
+      'It could not be reached from your network or region. You can turn it back on in Settings.',
+    );
+  }
 }
 
 export function selectCandidateForTrack(trackId: string, candidateId: string | null): void {
@@ -141,6 +174,7 @@ export async function startTrackSearch(
         },
       };
     });
+    if (!res.canceled) await disableRegionBlocked(res.results);
   } catch (err) {
     searchStore.setState((s) => {
       const cur = s.byTrackId[track.id];
@@ -228,6 +262,7 @@ export async function retrySingleProviderSearch(
       mergedCandidates: res.mergedCandidates,
       selectedCandidateId: repairSelection(cur.selectedCandidateId, res.mergedCandidates),
     }));
+    await disableRegionBlocked(searchStore.getState().byTrackId[track.id]?.results ?? []);
   } catch (err) {
     if (isStale()) return;
     patchTrackSearch(track.id, (cur) => ({ ...cur, searching: false, retryingProvider: null }));

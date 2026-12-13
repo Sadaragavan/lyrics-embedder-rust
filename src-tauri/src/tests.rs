@@ -37,7 +37,9 @@ use crate::persistence::{
     validate_ai_base_url, DraftsStore, LayerRecordStore, RemovedLyricsStore, ResolvedSecrets,
     SecretsStore, SettingsStore,
 };
-use crate::persistence::settings_store::create_default_settings;
+use crate::persistence::settings_store::{
+    create_default_settings, default_priority_order, sanitize_settings,
+};
 use crate::providers::adapters::musixmatch_signing::{
     clear_signing_cache_for_origin, extract_signing_bundle_from_js, hmac_sha256,
     seed_expired_signing_cache_for_test, sign_musixmatch_url, utc_yyyymmdd_from_unix_secs,
@@ -62,7 +64,7 @@ use crate::state::AppState;
 use crate::types::{
     AppSettings, AudioFormat, BatchSaveTrackInput, DraftEntry, LyricLayerRole, LyricType,
     ProviderConfig, ProviderErrorCode, ProviderId, ProviderSearchCandidate, ProviderSearchQuery,
-    ProviderSearchResult, RemoveLyricInput, SaveMode, SecretKeyName,
+    PriorityEntry, ProviderSearchResult, RemoveLyricInput, SaveMode, SecretKeyName,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -424,7 +426,7 @@ fn test_dpapi_secrets_and_removed_stores() {
         .iter()
         .find(|p| p.id == ProviderId::Limusic)
         .unwrap();
-    assert!(!limusic.enabled);
+    assert!(limusic.enabled);
     assert!(validate_ai_base_url("https://api.openai.com/v1").is_some());
     assert!(validate_ai_base_url("http://127.0.0.1:11434/v1").is_some());
     assert!(validate_ai_base_url("http://example.com/v1").is_none());
@@ -1719,10 +1721,7 @@ async fn test_qqmusic_connect_failure_fast_fails_without_fallback_requests() {
     .await;
 
     let (code, _message) = result.expect_err("a connect failure must surface as an error, not 0 hits");
-    assert!(
-        matches!(code, ProviderErrorCode::Network | ProviderErrorCode::Timeout),
-        "unexpected error code: {code:?}"
-    );
+    assert_eq!(code, ProviderErrorCode::RegionBlocked);
     assert_eq!(
         fallback.hits(),
         0,
@@ -1763,10 +1762,7 @@ async fn test_netease_connect_failure_fast_fails_without_fallback_requests() {
     .await;
 
     let (code, _message) = result.expect_err("a connect failure must surface as an error");
-    assert!(
-        matches!(code, ProviderErrorCode::Network | ProviderErrorCode::Timeout),
-        "unexpected error code: {code:?}"
-    );
+    assert_eq!(code, ProviderErrorCode::RegionBlocked);
     assert_eq!(
         fallback.hits(),
         0,
@@ -2420,12 +2416,16 @@ fn test_matching_part_number_and_timestamp_sanity() {
 }
 
 #[test]
-fn test_dedup_sort_prefers_closer_duration() {
+fn test_dedup_sort_priority_rows_then_closer_duration() {
     let query = offline_query("Song", "Artist", Some(200.0));
     let make = |id: &str, provider, duration, line: &str| {
         evaluated(id, provider, "Song", duration, &format!("[00:01.00]{line}"), &query)
     };
-    let priority = [(ProviderId::Kugou, 1), (ProviderId::Lrclib, 2)].into();
+    let priority = [
+        ((ProviderId::Kugou, LyricType::Synced), 1),
+        ((ProviderId::Lrclib, LyricType::Synced), 2),
+    ]
+    .into();
     let sorted = deduplicate_and_sort_candidates(
         vec![
             make("unknown", ProviderId::Kugou, None, "a"),
@@ -2436,7 +2436,8 @@ fn test_dedup_sort_prefers_closer_duration() {
         &priority,
     );
     let ids: Vec<&str> = sorted.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["exact", "near", "far", "unknown"]);
+    // The priority row decides first; duration orders candidates from the same row.
+    assert_eq!(ids, ["near", "far", "unknown", "exact"]);
 }
 
 #[test]
@@ -2865,4 +2866,106 @@ async fn test_musixmatch_refusal_reports_server_reason_without_token() {
         assert!(message.contains(expected), "{message}");
         assert!(!message.contains(token), "{message}");
     }
+}
+
+#[test]
+fn test_old_settings_get_new_priority_list_once() {
+    let dir = make_temp_dir("le4-priority");
+    let mut old = serde_json::to_value(create_default_settings()).unwrap();
+    old.as_object_mut().unwrap().remove("priorityOrder");
+    old.as_object_mut().unwrap().remove("settingsVersion");
+    old["providers"] = serde_json::json!([
+        {"id": "musixmatch", "enabled": true, "priority": 1},
+        {"id": "netease", "enabled": false, "priority": 2},
+        {"id": "qqmusic", "enabled": false, "priority": 3},
+        {"id": "limusic", "enabled": false, "priority": 4},
+        {"id": "kugou", "enabled": false, "priority": 5}
+    ]);
+    fs::write(dir.join("settings.json"), old.to_string()).unwrap();
+
+    let store = SettingsStore::new(&dir);
+    let mut loaded = store.load();
+    let enabled = |s: &AppSettings, id| s.providers.iter().find(|p| p.id == id).unwrap().enabled;
+    assert!(enabled(&loaded, ProviderId::Limusic));
+    assert!(enabled(&loaded, ProviderId::Netease));
+    assert!(enabled(&loaded, ProviderId::Qqmusic));
+    assert!(!enabled(&loaded, ProviderId::Musixmatch));
+    assert!(!enabled(&loaded, ProviderId::Kugou), "other switches are kept");
+    assert_eq!(loaded.priority_order, default_priority_order());
+    assert_eq!(loaded.providers[0].id, ProviderId::Limusic);
+
+    // A source switched off later stays off; Limusic and Musixmatch are fixed.
+    for p in &mut loaded.providers {
+        p.enabled = matches!(p.id, ProviderId::Musixmatch);
+    }
+    store.save(loaded).unwrap();
+    let again = store.load();
+    assert!(!enabled(&again, ProviderId::Netease));
+    assert!(enabled(&again, ProviderId::Limusic));
+    assert!(!enabled(&again, ProviderId::Musixmatch));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_priority_rows_mix_formats_and_keep_limusic_ahead() {
+    let row = |provider, format| PriorityEntry { provider, format };
+    let mut settings = create_default_settings();
+    settings.priority_order = vec![
+        row(ProviderId::Lrclib, LyricType::Synced),
+        row(ProviderId::Kugou, LyricType::Word),
+        row(ProviderId::Limusic, LyricType::Synced),
+        row(ProviderId::Lrclib, LyricType::Word),
+        row(ProviderId::Kugou, LyricType::Word),
+    ];
+    let order = sanitize_settings(settings).priority_order;
+    assert_eq!(order.len(), default_priority_order().len());
+    assert_eq!(
+        order[..4],
+        [
+            row(ProviderId::Limusic, LyricType::Synced),
+            row(ProviderId::Lrclib, LyricType::Synced),
+            row(ProviderId::Limusic, LyricType::Word),
+            row(ProviderId::Kugou, LyricType::Word),
+        ]
+    );
+
+    let query = offline_query("Song", "Artist", Some(200.0));
+    let synced = evaluated("s", ProviderId::Lrclib, "Song", Some(200.0), "[00:01.00]a", &query);
+    let word = evaluated(
+        "w",
+        ProviderId::Kugou,
+        "Song",
+        Some(200.0),
+        "[00:01.00]<00:01.00>b <00:01.50>c",
+        &query,
+    );
+    assert_eq!(word.lyric_type, LyricType::Word);
+    let ranks = [
+        ((ProviderId::Lrclib, LyricType::Synced), 1),
+        ((ProviderId::Kugou, LyricType::Word), 2),
+    ]
+    .into();
+    let sorted = deduplicate_and_sort_candidates(vec![word, synced], &ranks);
+    assert_eq!(sorted[0].id, "s", "a synced row may outrank a word-by-word row");
+}
+
+#[test]
+fn test_regional_errors_are_separated_from_other_failures() {
+    use crate::providers::adapters::map_regional_err;
+    use crate::providers::http_client::{HttpError, HttpErrorKind};
+    let err = |kind, unreachable| HttpError {
+        kind,
+        message: String::new(),
+        unreachable,
+    };
+    for blocked in [
+        err(HttpErrorKind::Status(403), false),
+        err(HttpErrorKind::Status(451), false),
+        err(HttpErrorKind::ConnectTimeout, true),
+    ] {
+        assert_eq!(map_regional_err(blocked).0, ProviderErrorCode::RegionBlocked);
+    }
+    assert_eq!(map_regional_err(err(HttpErrorKind::Status(500), false)).0, ProviderErrorCode::Network);
+    assert_eq!(map_regional_err(err(HttpErrorKind::Timeout, false)).0, ProviderErrorCode::Timeout);
+    assert_eq!(map_regional_err(err(HttpErrorKind::Blocked, false)).0, ProviderErrorCode::Network);
 }

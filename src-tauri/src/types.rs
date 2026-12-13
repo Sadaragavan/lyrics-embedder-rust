@@ -329,6 +329,8 @@ pub enum ProviderErrorCode {
     RateLimited,
     AuthRequired,
     CaptchaBlocked,
+    /// The source cannot be reached from this network or region.
+    RegionBlocked,
     NotSupported,
     ParseError,
     Unknown,
@@ -482,6 +484,13 @@ fn default_boidu_base_url() -> String {
     "https://api.betterlyrics.org".to_string()
 }
 
+/// One row of the priority list: a source and one lyric format it can return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PriorityEntry {
+    pub provider: ProviderId,
+    pub format: LyricType,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -496,6 +505,12 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     pub player_look: PlayerLookConfig,
     pub providers: Vec<ProviderConfig>,
+    /// Ranked source and format rows, best first.
+    #[serde(default)]
+    pub priority_order: Vec<PriorityEntry>,
+    /// Lets a one-time settings update run exactly once on older files.
+    #[serde(default)]
+    pub settings_version: u32,
     pub has_musixmatch_token: bool,
     pub has_boidu_api_key: bool,
     #[serde(default = "default_boidu_base_url")]

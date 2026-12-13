@@ -4,11 +4,13 @@ import {
   type AppSettings,
   type LayerRecordsWarningPayload,
   type PlayerLookConfig,
+  type PriorityEntry,
   type ProviderConfig,
   type ProviderId,
   type ThemePreference,
 } from '../../../shared/types';
 import { getElectronApi } from '../services/electronBridge';
+import { isAlwaysOn, isComingSoon, pinAlwaysOnRows } from '../features/providers/providerInfo';
 import { createStore } from './createStore';
 
 export type ActivityTab = 'studio' | 'batch' | 'removed' | 'settings';
@@ -158,8 +160,14 @@ export async function patchProviders(next: readonly ProviderConfig[]): Promise<A
 
 /** Flips one provider's `enabled` flag without changing the order. */
 export async function toggleProvider(id: ProviderId): Promise<AppSettings> {
-  const { providers } = uiStore.getState().settings;
+  const { settings } = uiStore.getState();
+  if (isAlwaysOn(id) || isComingSoon(id)) return settings;
+  const { providers } = settings;
   return patchProviders(providers.map((p) => (p.id === id ? { ...p, enabled: !p.enabled } : p)));
+}
+
+export async function patchPriorityOrder(rows: readonly PriorityEntry[]): Promise<AppSettings> {
+  return updateAppSettings({ priorityOrder: pinAlwaysOnRows(rows) });
 }
 
 export async function updatePlayerLook(patch: Partial<PlayerLookConfig>): Promise<AppSettings> {

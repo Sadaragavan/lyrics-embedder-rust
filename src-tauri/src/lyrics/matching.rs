@@ -282,9 +282,28 @@ fn duration_bucket(candidate: &ProviderSearchCandidate) -> u8 {
     }
 }
 
+/// Priority-list position of each source and lyric format; lower is better.
+pub type PriorityRanks = std::collections::HashMap<(ProviderId, LyricType), u32>;
+
+/// A combination that is not listed ranks with the last row of its format.
+fn priority_rank(ranks: &PriorityRanks, candidate: &ProviderSearchCandidate) -> u32 {
+    let format = candidate.lyric_type;
+    ranks
+        .get(&(candidate.provider, format))
+        .copied()
+        .or_else(|| {
+            ranks
+                .iter()
+                .filter(|((_, f), _)| *f == format)
+                .map(|(_, rank)| *rank)
+                .max()
+        })
+        .unwrap_or(10_000 + (LyricType::Word as u32 - format as u32))
+}
+
 pub fn deduplicate_and_sort_candidates(
     candidates: Vec<ProviderSearchCandidate>,
-    priority_map: &std::collections::HashMap<ProviderId, u32>,
+    ranks: &PriorityRanks,
 ) -> Vec<ProviderSearchCandidate> {
     let mut seen: std::collections::HashMap<String, ProviderSearchCandidate> =
         std::collections::HashMap::new();
@@ -307,8 +326,8 @@ pub fn deduplicate_and_sort_candidates(
             if !existing.sources.contains(&cand.provider) {
                 existing.sources.push(cand.provider);
             }
-            let cand_prio = priority_map.get(&cand.provider).copied().unwrap_or(999);
-            let ex_prio = priority_map.get(&existing.provider).copied().unwrap_or(999);
+            let cand_prio = priority_rank(ranks, &cand);
+            let ex_prio = priority_rank(ranks, existing);
             if cand.likely_match && !existing.likely_match
                 || (cand.likely_match == existing.likely_match && cand_prio < ex_prio)
             {
@@ -325,17 +344,12 @@ pub fn deduplicate_and_sort_candidates(
     out.sort_by(|a, b| {
         b.likely_match
             .cmp(&a.likely_match)
-            .then_with(|| (b.lyric_type as u8).cmp(&(a.lyric_type as u8)))
+            .then_with(|| priority_rank(ranks, a).cmp(&priority_rank(ranks, b)))
             .then_with(|| duration_bucket(a).cmp(&duration_bucket(b)))
             .then_with(|| {
                 let da = a.duration_diff_sec.unwrap_or(f64::MAX);
                 let db = b.duration_diff_sec.unwrap_or(f64::MAX);
                 da.total_cmp(&db)
-            })
-            .then_with(|| {
-                let pa = priority_map.get(&a.provider).copied().unwrap_or(999);
-                let pb = priority_map.get(&b.provider).copied().unwrap_or(999);
-                pa.cmp(&pb)
             })
             .then_with(|| b.title_similarity.total_cmp(&a.title_similarity))
             .then_with(|| b.artist_similarity.total_cmp(&a.artist_similarity))

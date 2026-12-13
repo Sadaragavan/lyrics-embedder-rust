@@ -9,7 +9,7 @@ pub use fingerprint::{
 };
 pub use layer_builder::assemble_multilayer_candidate;
 pub use matching::{
-    build_evaluated_candidate, clean_search_title, deduplicate_and_sort_candidates,
+    build_evaluated_candidate, clean_search_title, deduplicate_and_sort_candidates, PriorityRanks,
     check_timestamp_sanity, detect_part_number_mismatch, extract_part_numbers,
     split_artist_credits, EvaluatedCandidateDraft,
 };
