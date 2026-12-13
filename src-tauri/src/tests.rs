@@ -2805,3 +2805,56 @@ async fn test_batch_save_honors_cancel_and_releases_lock() {
         .unwrap();
     assert!(again.iter().all(|r| r.result.ok));
 }
+
+#[tokio::test]
+async fn test_musixmatch_refusal_reports_server_reason_without_token() {
+    let token = "offline-refusal-token-123456";
+    let server = spawn_loopback(16, move |request| {
+        let line = request.lines().next().unwrap_or("");
+        if line.starts_with("GET / ") {
+            (200, r#"<script src="/_next/static/chunks/app-cfg.js"></script>"#.to_string())
+        } else if line.contains("app-cfg.js") {
+            (200, r#"var c={CLIENT_KEY:"offline-signing-key-0123456789"};"#.to_string())
+        } else if line.contains("Echoed") {
+            (403, format!("<html>\n  blocked request for {token} </html>"))
+        } else {
+            (401, r#"{"message":{"header":{"status_code":401,"hint":"captcha"}}}"#.to_string())
+        }
+    });
+    let secrets = ResolvedSecrets {
+        musixmatch_token: Some(token.to_string()),
+        ..Default::default()
+    };
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let ws_base = format!("{}/ws/1.1", server.base_url);
+
+    for (title, expected) in [
+        ("Hinted", "(HTTP 401, hint: captcha)"),
+        ("Echoed", "(HTTP 403, reply: <html> blocked request for [REDACTED] </html>)"),
+    ] {
+        let query = ProviderSearchQuery {
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            album: None,
+            duration_sec: None,
+            query_text: None,
+            artist_text: None,
+            youtube_video_id: None,
+            youtube_match_confidence: None,
+        };
+        let (code, message) = musixmatch::search_with_urls(
+            &query,
+            5.0,
+            &secrets,
+            &http,
+            &server.base_url,
+            &ws_base,
+            Some("20261213"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code, ProviderErrorCode::AuthRequired, "{message}");
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains(token), "{message}");
+    }
+}

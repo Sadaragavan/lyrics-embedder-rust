@@ -113,6 +113,29 @@ fn title_similarity(query_title: &str, track_title: &str) -> f64 {
     raw.max(cleaned)
 }
 
+/// What Musixmatch said when it refused a request: the API `hint` if there is one, otherwise the
+/// start of the reply body. The user token is removed in case the reply echoes the request.
+fn refusal_detail(body: &[u8], request_url: &str) -> String {
+    let text = String::from_utf8_lossy(body);
+    let hint = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v["message"]["header"]["hint"].as_str().map(str::to_string))
+        .filter(|h| !h.trim().is_empty());
+    let mut detail = match &hint {
+        Some(h) => format!("hint: {h}"),
+        None => format!("reply: {}", text.split_whitespace().collect::<Vec<_>>().join(" ")),
+    };
+    let token = url::Url::parse(request_url).ok().and_then(|u| {
+        u.query_pairs()
+            .find(|(k, _)| k == "usertoken")
+            .map(|(_, v)| v.into_owned())
+    });
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        detail = detail.replace(&token, "[REDACTED]");
+    }
+    detail.chars().take(160).collect()
+}
+
 async fn signed_mxm_get(
     unsigned_url: &str,
     web_origin: &str,
@@ -148,10 +171,13 @@ async fn signed_mxm_get(
             if attempt == 0 {
                 continue;
             }
+            let detail = refusal_detail(&resp.body, unsigned_url);
             return Err((
                 ProviderErrorCode::AuthRequired,
-                "Musixmatch rejected usertoken or signature (HTTP 401/403). Sign in again via Settings."
-                    .to_string(),
+                format!(
+                    "Musixmatch rejected usertoken or signature (HTTP {}, {detail}). Sign in again via Settings.",
+                    resp.status
+                ),
             ));
         }
 
@@ -186,10 +212,11 @@ async fn signed_mxm_get(
             if attempt == 0 {
                 continue;
             }
+            let detail = refusal_detail(&resp.body, unsigned_url);
             return Err((
                 ProviderErrorCode::AuthRequired,
                 format!(
-                    "Musixmatch rejected usertoken or signature (status {header_status}). Sign in again via Settings."
+                    "Musixmatch rejected usertoken or signature (status {header_status}, {detail}). Sign in again via Settings."
                 ),
             ));
         }
