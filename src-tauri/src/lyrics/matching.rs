@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -6,8 +6,8 @@ use strsim::normalized_damerau_levenshtein;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::types::{
-    CandidateLayerColumn, LyricLayerRole, LyricType, ProviderAttribution, ProviderId,
-    ProviderSearchCandidate, ProviderSearchQuery,
+    CandidateLayerColumn, LyricDocument, LyricLayerRole, LyricType, ProviderAttribution,
+    ProviderId, ProviderSearchCandidate, ProviderSearchQuery,
 };
 
 use super::parser::parse_lyrics;
@@ -18,6 +18,14 @@ static FEAT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:feat\.?|ft\.?|featuring)\b.*$").unwrap());
 static NON_ALNUM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}\s]+").unwrap());
+
+// Roman numerals are limited to I/V/X so words such as "Mix" never read as a part number.
+static PART_NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:part|pt|volume|vol|version|ver)(?:\.\s*|\s+)([ivx]+|\d+)\b|\b(?:part|pt|vol)(\d+)\b|#\s*(\d+)\b)",
+    )
+    .unwrap()
+});
 
 static VERSION_MARKERS: &[(&str, &str)] = &[
     ("live", "live"),
@@ -82,6 +90,74 @@ fn extract_version_tags(text: &str) -> HashSet<&'static str> {
     tags
 }
 
+fn roman_value(token: &str) -> Option<u32> {
+    let mut total = 0i64;
+    let mut previous = 0i64;
+    for c in token.chars().rev() {
+        let value = match c.to_ascii_lowercase() {
+            'i' => 1,
+            'v' => 5,
+            'x' => 10,
+            _ => return None,
+        };
+        if value < previous {
+            total -= value;
+        } else {
+            total += value;
+            previous = value;
+        }
+    }
+    u32::try_from(total).ok().filter(|v| *v > 0)
+}
+
+/// Part / volume / version numbers in arabic or roman form (`Part 2`, `Pt. II`, `Vol.3`, `#4`).
+pub fn extract_part_numbers(text: &str) -> BTreeSet<u32> {
+    PART_NUMBER_RE
+        .captures_iter(text)
+        .filter_map(|caps| {
+            let token = caps.iter().skip(1).flatten().next()?.as_str();
+            token.parse::<u32>().ok().or_else(|| roman_value(token))
+        })
+        .collect()
+}
+
+/// Flags a mismatch only when both sides name part numbers and none of them agree.
+pub fn detect_part_number_mismatch(query_text: &str, candidate_text: &str) -> Option<String> {
+    let wanted = extract_part_numbers(query_text);
+    let found = extract_part_numbers(candidate_text);
+    if wanted.is_empty() || found.is_empty() || !wanted.is_disjoint(&found) {
+        return None;
+    }
+    let join = |set: &BTreeSet<u32>| set.iter().map(u32::to_string).collect::<Vec<_>>().join("/");
+    Some(format!("part {} vs {}", join(&found), join(&wanted)))
+}
+
+/// Sanity checks for timed lyrics: stamps outside the track, or every line sharing one stamp.
+pub fn check_timestamp_sanity(
+    doc: &LyricDocument,
+    track_duration_sec: Option<f64>,
+) -> Option<Vec<String>> {
+    if !matches!(doc.lyric_type, LyricType::Synced | LyricType::Word) {
+        return None;
+    }
+    let times: Vec<i64> = doc.lines.iter().filter_map(|l| l.time_ms).collect();
+    let limit_ms = track_duration_sec
+        .filter(|d| *d > 0.0)
+        .map(|d| (d + 5.0) * 1000.0);
+
+    let mut issues = Vec::new();
+    if times
+        .iter()
+        .any(|&t| t < 0 || limit_ms.is_some_and(|limit| t as f64 > limit))
+    {
+        issues.push("Timestamps fall outside the track".to_string());
+    }
+    if times.len() > 1 && times.iter().all(|&t| t == times[0]) {
+        issues.push("All timestamps are identical".to_string());
+    }
+    (!issues.is_empty()).then_some(issues)
+}
+
 pub struct EvaluatedCandidateDraft {
     pub id: String,
     pub provider: ProviderId,
@@ -138,6 +214,17 @@ pub fn build_evaluated_candidate(
     if let Some(vm) = &version_mismatch {
         check_reasons.push(format!("Version tag mismatch ({vm})"));
     }
+    let part_number_mismatch = detect_part_number_mismatch(
+        &format!("{} {}", query.title, query.album.as_deref().unwrap_or("")),
+        &format!("{} {}", draft.title, draft.album),
+    );
+    if let Some(mismatch) = &part_number_mismatch {
+        check_reasons.push(format!("Part number mismatch ({mismatch})"));
+    }
+    let timestamp_sanity_issues = check_timestamp_sanity(&doc, query.duration_sec);
+    if let Some(issues) = &timestamp_sanity_issues {
+        check_reasons.extend(issues.iter().cloned());
+    }
 
     let mut has_translation = false;
     let mut has_romanization = false;
@@ -177,12 +264,21 @@ pub fn build_evaluated_candidate(
         title_similarity: title_sim,
         artist_similarity: artist_sim,
         version_mismatch,
-        part_number_mismatch: None,
-        timestamp_sanity_issues: None,
+        part_number_mismatch,
+        timestamp_sanity_issues,
         attribution: draft.attribution,
         source_url: draft.source_url,
         video_id: draft.video_id,
         credit_notes: draft.credit_notes,
+    }
+}
+
+/// 0 = within a second of the track, 1 = further off, 2 = unknown.
+fn duration_bucket(candidate: &ProviderSearchCandidate) -> u8 {
+    match candidate.duration_diff_sec {
+        Some(diff) if diff <= 1.0 => 0,
+        Some(_) => 1,
+        None => 2,
     }
 }
 
@@ -230,16 +326,19 @@ pub fn deduplicate_and_sort_candidates(
         b.likely_match
             .cmp(&a.likely_match)
             .then_with(|| (b.lyric_type as u8).cmp(&(a.lyric_type as u8)))
+            .then_with(|| duration_bucket(a).cmp(&duration_bucket(b)))
+            .then_with(|| {
+                let da = a.duration_diff_sec.unwrap_or(f64::MAX);
+                let db = b.duration_diff_sec.unwrap_or(f64::MAX);
+                da.total_cmp(&db)
+            })
             .then_with(|| {
                 let pa = priority_map.get(&a.provider).copied().unwrap_or(999);
                 let pb = priority_map.get(&b.provider).copied().unwrap_or(999);
                 pa.cmp(&pb)
             })
-            .then_with(|| {
-                b.title_similarity
-                    .partial_cmp(&a.title_similarity)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .then_with(|| b.title_similarity.total_cmp(&a.title_similarity))
+            .then_with(|| b.artist_similarity.total_cmp(&a.artist_similarity))
     });
     out
 }

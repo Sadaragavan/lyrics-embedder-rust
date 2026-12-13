@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import type { BatchSaveTrackInput } from '../../../../shared/types';
+import { ConfirmDialog } from '../dialogs/ConfirmDialog';
 import { batchStore, cancelBatchFetch, runBatchFetch, runBatchSave } from '../../stores/batchStore';
 import { useStore } from '../../stores/createStore';
 import {
@@ -31,6 +32,7 @@ export function BatchWorkspace() {
     lib.checkedTrackIds.size > 0 ? 'checked' : 'missing',
   );
   const [includeNeedsReview, setIncludeNeedsReview] = useState(false);
+  const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
 
   const targetTracks = useMemo(() => {
     if (scope === 'checked') {
@@ -80,6 +82,9 @@ export function BatchWorkspace() {
     }
     return items;
   }, [batch.fetchResults, includeNeedsReview, saveMode, trackById]);
+
+  const embeddedCount = savableItems.filter((i) => i.mode !== 'sidecar').length;
+  const sidecarCount = savableItems.filter((i) => i.mode !== 'embedded').length;
 
   const pct =
     batch.progress && batch.progress.total > 0
@@ -132,7 +137,7 @@ export function BatchWorkspace() {
             <button
               type="button"
               disabled={batch.running || savableItems.length === 0}
-              onClick={() => void runBatchSave(savableItems)}
+              onClick={() => setConfirmSaveOpen(true)}
               data-testid="batch-save-btn"
               className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
             >
@@ -340,6 +345,19 @@ export function BatchWorkspace() {
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmSaveOpen}
+        danger
+        title={`Overwrite ${savableItems.length} file(s)?`}
+        message={`${embeddedCount} item(s) will write embedded tags and ${sidecarCount} will write .lrc sidecars. Existing lyrics in those places are replaced.`}
+        confirmLabel="Overwrite files"
+        onCancel={() => setConfirmSaveOpen(false)}
+        onConfirm={() => {
+          setConfirmSaveOpen(false);
+          void runBatchSave(savableItems);
+        }}
+      />
     </section>
   );
 }

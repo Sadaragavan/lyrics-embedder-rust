@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::lyrics::{compute_lyric_fingerprint, extract_snippet_lines, REMOVED_LYRICS_MAX_RECORDS};
-use crate::types::{ProviderSearchResult, RemoveLyricInput, RemovedLyricRecord};
+use crate::types::{RemoveLyricInput, RemovedLyricRecord};
 
 use super::atomic_fs::{atomic_write_json, read_json_or_default};
 
@@ -66,19 +66,5 @@ impl RemovedLyricsStore {
         let empty: Vec<RemovedLyricRecord> = Vec::new();
         atomic_write_json(&self.file_path, &empty)?;
         Ok(empty)
-    }
-
-    pub fn filter_result(
-        &self,
-        blocked: &HashSet<String>,
-        mut result: ProviderSearchResult,
-    ) -> ProviderSearchResult {
-        if blocked.is_empty() || result.candidates.is_empty() {
-            return result;
-        }
-        result.candidates.retain(|c| {
-            c.raw_lyrics.trim().is_empty() || !blocked.contains(&compute_lyric_fingerprint(&c.raw_lyrics))
-        });
-        result
     }
 }

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { parseLyrics } from '../../src/shared/lyrics';
 import type { TrackInfo } from '../../src/shared/types';
 import {
+  buildTrackSessionPreview,
   editorStore,
   ensureTrackEditorSession,
   normalizeTrackSession,
@@ -96,5 +97,32 @@ describe('editorStore undo/redo, normalize, save, and revert', () => {
     const ok = await saveTrackLyricsSession(track);
     expect(ok).toBe(true);
     expect(api.saveTrackLyrics).toHaveBeenCalled();
+  });
+
+  it('reconciles sessions when the track on disk changes', () => {
+    setTestElectronApi(createMockElectronApi());
+    const track = makeTrack();
+    const initial = ensureTrackEditorSession(track);
+    expect(buildTrackSessionPreview({ ...track })).toBe(initial);
+    expect(ensureTrackEditorSession({ ...track })).toBe(initial);
+
+    // A clean session is rebuilt from the new baseline with no history.
+    const changed = { ...track, activeLyrics: parseLyrics('[00:02.00]Rescanned') };
+    const rebuilt = ensureTrackEditorSession(changed);
+    expect(rebuilt.rawText).toContain('Rescanned');
+    expect(rebuilt.past).toHaveLength(0);
+    expect(rebuilt.dirty).toBe(false);
+
+    // A dirty session keeps the edit and history, and recomputes `dirty`.
+    updateTrackLyrics(changed, '[00:02.00]My edit');
+    const again = { ...changed, activeLyrics: parseLyrics('[00:03.00]Changed again') };
+    const kept = ensureTrackEditorSession(again);
+    expect(kept.rawText).toBe('[00:02.00]My edit');
+    expect(kept.past).toHaveLength(1);
+    expect(kept.baselineRaw).toContain('Changed again');
+    expect(kept.dirty).toBe(true);
+
+    const caughtUp = { ...again, activeLyrics: parseLyrics('[00:02.00]My edit') };
+    expect(ensureTrackEditorSession(caughtUp).dirty).toBe(false);
   });
 });

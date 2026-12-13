@@ -20,6 +20,8 @@ export interface TrackSearchState {
   localSidecar: LocalSidecarCandidate | null;
   selectedCandidateId: string | null;
   canceled: boolean;
+  /** Set while a single-provider retry is in flight. */
+  retryingProvider?: ProviderId | null;
 }
 
 export interface SearchStoreState {
@@ -172,38 +174,80 @@ export async function cancelTrackSearch(trackId: string): Promise<void> {
   });
 }
 
+function patchTrackSearch(
+  trackId: string,
+  patch: (cur: TrackSearchState) => TrackSearchState,
+): void {
+  searchStore.setState((s) => {
+    const cur = s.byTrackId[trackId];
+    if (!cur) return s;
+    return { ...s, byTrackId: { ...s.byTrackId, [trackId]: patch(cur) } };
+  });
+}
+
+/** Keeps the current pick when it survived, otherwise falls back to the top candidate. */
+function repairSelection(
+  selectedId: string | null,
+  candidates: readonly ProviderSearchCandidate[],
+): string | null {
+  return candidates.some((c) => c.id === selectedId) ? selectedId : candidates[0]?.id ?? null;
+}
+
 export async function retrySingleProviderSearch(
   track: TrackInfo,
   provider: ProviderId,
   queryText?: string,
 ): Promise<void> {
-  const requestId = `retry-${Date.now()}`;
-  const res = await getElectronApi().retryProviderSearch({
-    trackId: track.id,
-    requestId,
-    provider,
-    query: buildTrackSearchQuery(track, queryText),
-    filePath: track.filePath,
-  });
+  const baseline = searchStore.getState().byTrackId[track.id];
+  // One request at a time: two merges built on the same baseline would overwrite each other.
+  if (!baseline || baseline.searching) return;
+  const baselineRequestId = baseline.requestId;
+  patchTrackSearch(track.id, (cur) => ({ ...cur, searching: true, retryingProvider: provider }));
 
-  searchStore.setState((s) => {
-    const cur = s.byTrackId[track.id];
-    if (!cur) return s;
-    const nextResults = [...cur.results.filter((r) => r.provider !== provider), res];
-    const seenIds = new Set<string>();
-    const nextMerged: ProviderSearchCandidate[] = [];
-    for (const c of [...res.candidates, ...cur.mergedCandidates]) {
-      if (!seenIds.has(c.id)) {
-        seenIds.add(c.id);
-        nextMerged.push(c);
-      }
-    }
+  // Stale once the entry is gone, a newer search replaced it, or the user canceled.
+  const isStale = (): boolean => {
+    const cur = searchStore.getState().byTrackId[track.id];
+    return !cur || cur.requestId !== baselineRequestId || !cur.searching;
+  };
+
+  try {
+    const res = await getElectronApi().retryProviderSearch({
+      trackId: track.id,
+      requestId: `retry-${Date.now()}`,
+      provider,
+      query: buildTrackSearchQuery(track, queryText),
+      filePath: track.filePath,
+      existingCandidates: baseline.mergedCandidates,
+    });
+    if (isStale()) return;
+    patchTrackSearch(track.id, (cur) => ({
+      ...cur,
+      searching: false,
+      retryingProvider: null,
+      results: [...cur.results.filter((r) => r.provider !== provider), res.result],
+      mergedCandidates: res.mergedCandidates,
+      selectedCandidateId: repairSelection(cur.selectedCandidateId, res.mergedCandidates),
+    }));
+  } catch (err) {
+    if (isStale()) return;
+    patchTrackSearch(track.id, (cur) => ({ ...cur, searching: false, retryingProvider: null }));
+    addToast('error', 'Retry failed', err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** Removes a disabled provider's result and every candidate that only it supplied. */
+export function pruneProviderFromSearch(trackId: string, providerId: ProviderId): void {
+  patchTrackSearch(trackId, (cur) => {
+    const mergedCandidates = cur.mergedCandidates.flatMap((c) => {
+      if (!c.sources.includes(providerId)) return [c];
+      const sources = c.sources.filter((id) => id !== providerId);
+      return sources.length > 0 ? [{ ...c, sources }] : [];
+    });
     return {
-      ...s,
-      byTrackId: {
-        ...s.byTrackId,
-        [track.id]: { ...cur, results: nextResults, mergedCandidates: nextMerged },
-      },
+      ...cur,
+      results: cur.results.filter((r) => r.provider !== providerId),
+      mergedCandidates,
+      selectedCandidateId: repairSelection(cur.selectedCandidateId, mergedCandidates),
     };
   });
 }

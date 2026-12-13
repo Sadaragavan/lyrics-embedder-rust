@@ -161,6 +161,13 @@ export interface RetryProviderSearchInput {
   provider: ProviderId;
   query: ProviderSearchQuery;
   filePath?: string;
+  /** Candidates already on screen, re-ranked by the backend together with the retried ones. */
+  existingCandidates?: ProviderSearchCandidate[];
+}
+
+export interface RetryProviderSearchResponse {
+  result: ProviderSearchResult;
+  mergedCandidates: ProviderSearchCandidate[];
 }
 
 export interface SearchLyricsResponse {
@@ -237,7 +244,7 @@ export interface ElectronApi {
   onMenuAction(cb: (action: MenuActionId) => void): () => void;
   searchLyrics(req: SearchLyricsInput): Promise<SearchLyricsResponse>;
   cancelSearch(req: CancelSearchInput): Promise<boolean>;
-  retryProviderSearch(req: RetryProviderSearchInput): Promise<ProviderSearchResult>;
+  retryProviderSearch(req: RetryProviderSearchInput): Promise<RetryProviderSearchResponse>;
   onSearchProviderResult(cb: (event: ProviderSearchProgressEvent) => void): () => void;
   updateSettings(patch: Partial<AppSettings>): Promise<AppSettings>;
   resetSettings(): Promise<AppSettings>;

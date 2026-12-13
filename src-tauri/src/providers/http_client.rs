@@ -29,6 +29,27 @@ impl HttpError {
     pub fn is_connect_or_dns_failure(&self) -> bool {
         self.unreachable
     }
+
+    /// True when the exchange did not complete (connect, DNS, TLS, timeout, broken stream or
+    /// blocked host), so no secondary endpoint may be tried.
+    pub fn is_transport_failure(&self) -> bool {
+        self.unreachable
+            || matches!(
+                self.kind,
+                HttpErrorKind::ConnectTimeout
+                    | HttpErrorKind::Timeout
+                    | HttpErrorKind::Network(_)
+                    | HttpErrorKind::Blocked
+            )
+    }
+
+    pub fn status(status: u16) -> Self {
+        Self {
+            kind: HttpErrorKind::Status(status),
+            message: format!("HTTP error status {status}"),
+            unreachable: false,
+        }
+    }
 }
 
 impl std::fmt::Display for HttpError {
@@ -66,8 +87,13 @@ fn classify_send_error(err: &reqwest::Error, timeout_ms: u64) -> HttpError {
 }
 
 fn body_read_error(err: &reqwest::Error) -> HttpError {
+    let kind = if err.is_timeout() {
+        HttpErrorKind::Timeout
+    } else {
+        HttpErrorKind::Network(format!("{err}"))
+    };
     HttpError {
-        kind: HttpErrorKind::Network(format!("{err}")),
+        kind,
         message: format!("Failed reading response body: {err}"),
         unreachable: false,
     }
@@ -95,6 +121,15 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 }
 
 impl HttpResponseData {
+    /// Turns a non-2xx response into a typed status error.
+    pub fn ensure_success(self) -> Result<Self, HttpError> {
+        if (200..300).contains(&self.status) {
+            Ok(self)
+        } else {
+            Err(HttpError::status(self.status))
+        }
+    }
+
     pub fn text_utf8(&self) -> String {
         String::from_utf8_lossy(&self.body).to_string()
     }
@@ -249,11 +284,7 @@ impl ProviderHttpClient {
         let status = resp.status().as_u16();
         let bytes = resp.bytes().await.map_err(|e| body_read_error(&e))?;
         if !(200..300).contains(&status) {
-            return Err(HttpError {
-                kind: HttpErrorKind::Status(status),
-                message: format!("HTTP error status {status}"),
-                unreachable: false,
-            });
+            return Err(HttpError::status(status));
         }
         serde_json::from_slice(&bytes).map_err(|e| HttpError {
             kind: HttpErrorKind::Parse(format!("{e}")),

@@ -25,7 +25,7 @@ pub fn build_search_cache_key(
     has_secret: bool,
 ) -> String {
     serde_json::json!([
-        "v2",
+        "v3",
         provider.as_str(),
         query.title.trim().to_lowercase(),
         query.artist.trim().to_lowercase(),
@@ -34,6 +34,8 @@ pub fn build_search_cache_key(
         query.query_text.as_deref().unwrap_or("").trim().to_lowercase(),
         query.youtube_video_id.as_deref().unwrap_or(""),
         query.youtube_match_confidence.as_deref().unwrap_or(""),
+        // `null` and "" differ: an empty override searches without any artist.
+        query.artist_text.as_deref().map(|a| a.trim().to_lowercase()),
         (duration_tolerance_sec * 10.0).round() as i64,
         has_secret
     ])

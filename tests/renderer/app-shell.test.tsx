@@ -6,6 +6,7 @@ import type { TrackInfo } from '../../src/shared/types';
 import { App } from '../../src/renderer/src/App';
 import { setTestElectronApi } from '../../src/renderer/src/services/electronBridge';
 import { audioEngine } from '../../src/renderer/src/services/audioEngine';
+import { uiStore } from '../../src/renderer/src/stores/uiStore';
 import { createMockElectronApi, makeRendererDefaultSettings } from './mockElectronApi';
 
 function makeTrack(id: string, title: string, lyricType: 'word' | 'empty'): TrackInfo {
@@ -133,5 +134,30 @@ describe('AppShell, LibrarySidebar, TransportBar, and CommandPalette', () => {
     await waitFor(() => {
       expect(api.ackSaveUnload).toHaveBeenCalledWith(tWord.filePath);
     });
+  });
+
+  it('returns to Studio on track click while preserving the last Studio view', async () => {
+    const track = makeTrack('t1', 'Starlight', 'word');
+    setTestElectronApi(
+      createMockElectronApi({
+        getLibraryState: vi.fn(async () => ({
+          folders: ['C:\\Music'],
+          tracks: [track],
+          settings: makeRendererDefaultSettings(),
+          drafts: {},
+        })),
+      }),
+    );
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByTestId('track-row-t1');
+
+    await user.click(screen.getByRole('tab', { name: 'Timeline' }));
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await user.click(screen.getByTestId('track-row-t1'));
+
+    expect(uiStore.getState().activityTab).toBe('studio');
+    expect(uiStore.getState().studioMode).toBe('timeline');
+    expect(screen.getByTestId('studio-panel-timeline')).toBeDefined();
   });
 });

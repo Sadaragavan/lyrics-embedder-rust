@@ -23,7 +23,7 @@ use crate::library::scanner::{build_track_info, scan_library_folders};
 use crate::lyrics::{attach_line_roles, parse_lyrics};
 use crate::persistence::settings_store::{create_default_settings, sanitize_settings};
 use crate::providers::orchestrator::{
-    run_single_provider, search_track_with_priority, OrchestratorConfig,
+    merge_retry_result, run_single_provider, search_track_with_priority, OrchestratorConfig,
 };
 use crate::services::ai_service::run_ai_transform;
 use crate::state::AppState;
@@ -32,8 +32,8 @@ use crate::types::{
     BatchFetchItemResult, BatchSaveItemResult, BatchSaveTrackInput, BlockedNetworkRequest,
     DraftEntry, ExportLyricsResult, ImportLrcDialogResult, LyricLayerRole, ProviderId,
     ProviderSearchCandidate, ProviderSearchProgressEvent, ProviderSearchQuery,
-    ProviderSearchResult, RemoveLyricInput, RemovedLyricRecord, SaveMode, SaveTrackLyricsInput,
-    SaveTrackOutcome, SearchLyricsResponse, SecretKeyName, SecretsStatus, TrackInfo,
+    RemoveLyricInput, RemovedLyricRecord, RetryProviderSearchResponse, SaveMode,
+    SaveTrackLyricsInput, SaveTrackOutcome, SearchLyricsResponse, SecretKeyName, SecretsStatus, TrackInfo,
     YtmAuthStatus,
 };
 
@@ -99,6 +99,8 @@ pub struct RetryProviderPayload {
     pub query: ProviderSearchQuery,
     #[allow(dead_code)]
     pub file_path: Option<String>,
+    #[serde(default)]
+    pub existing_candidates: Vec<ProviderSearchCandidate>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -646,7 +648,7 @@ pub async fn cancel_search(
 pub async fn retry_provider_search(
     state: State<'_, Arc<AppState>>,
     req: RetryProviderPayload,
-) -> Result<ProviderSearchResult, String> {
+) -> Result<RetryProviderSearchResponse, String> {
     let settings = state.effective_settings();
     let secrets = state.secrets_store.get_resolved();
     let blocked = state.removed_store.fingerprints();
@@ -662,7 +664,12 @@ pub async fn retry_provider_search(
     .await;
     let _ = req.track_id;
     let _ = req.request_id;
-    Ok(state.removed_store.filter_result(&blocked, res))
+    Ok(merge_retry_result(
+        res,
+        req.existing_candidates,
+        &settings,
+        &blocked,
+    ))
 }
 
 #[tauri::command]
@@ -726,7 +733,8 @@ pub async fn batch_save_lyrics(
             &state.layer_records,
             &unload_fn,
         )
-        .await;
+        .await
+        .map_err(|e| format!("{e}"))?;
 
     for r in &results {
         if let Some(ref updated) = r.updated_track {

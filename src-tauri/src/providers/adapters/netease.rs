@@ -53,10 +53,31 @@ pub fn parse_netease_yrc(yrc: &str) -> String {
 }
 
 fn must_fail_fast(err: &HttpError) -> bool {
-    matches!(
-        err.kind,
-        HttpErrorKind::ConnectTimeout | HttpErrorKind::Timeout | HttpErrorKind::Blocked
-    ) || err.is_connect_or_dns_failure()
+    err.is_transport_failure()
+}
+
+/// Returns the decoded JSON reply. A reply that is not JSON, or an HTTP error without an API
+/// `code`, is an error rather than an empty result.
+fn decode_reply(resp: HttpResponseData) -> Result<Value, HttpError> {
+    let val = decode_eapi_json(&resp);
+    let has_code = val["code"].as_i64().is_some();
+    if has_code || ((200..300).contains(&resp.status) && !val.is_null()) {
+        return Ok(val);
+    }
+    let resp = resp.ensure_success()?;
+    Err(HttpError {
+        kind: HttpErrorKind::Parse("not JSON".to_string()),
+        message: format!("Invalid NetEase response (HTTP {}).", resp.status),
+        unreachable: false,
+    })
+}
+
+fn rejected_error(val: &Value) -> (ProviderErrorCode, String) {
+    let code = val["code"].as_i64().unwrap_or(0);
+    (
+        ProviderErrorCode::Network,
+        format!("NetEase request rejected (code {code})."),
+    )
 }
 
 fn decode_eapi_json(resp: &HttpResponseData) -> Value {
@@ -157,13 +178,9 @@ async fn fallback_search(
         .get_bytes(&url, headers, 8_000)
         .await
         .map_err(map_http_err)?;
-    let val = resp.json_value().map_err(map_http_err)?;
+    let val = decode_reply(resp).map_err(map_http_err)?;
     if !code_ok(&val) {
-        let code = val["code"].as_i64().unwrap_or(0);
-        return Err((
-            ProviderErrorCode::Network,
-            format!("NetEase search rejected (code {code})."),
-        ));
+        return Err(rejected_error(&val));
     }
     Ok(val["result"]["songs"].as_array().cloned().unwrap_or_default())
 }
@@ -172,18 +189,13 @@ async fn fallback_lyric(
     song_id: i64,
     headers: &[(&str, &str)],
     http: &ProviderHttpClient,
-) -> Result<Option<NeteaseLyrics>, (ProviderErrorCode, String)> {
+) -> Result<Value, HttpError> {
     let base = env_endpoint(
         "LRC_EMBEDDER_TEST_NETEASE_FALLBACK_LYRIC_URL",
         NETEASE_FALLBACK_LYRIC_URL,
     );
     let url = format!("{base}?id={song_id}&lv=1&tv=1&rv=1");
-    let resp = http
-        .get_bytes(&url, headers, 8_000)
-        .await
-        .map_err(map_http_err)?;
-    let val = resp.json_value().map_err(map_http_err)?;
-    Ok(parse_lyric_payload(&val))
+    decode_reply(http.get_bytes(&url, headers, 8_000).await?)
 }
 
 pub async fn search(
@@ -195,7 +207,7 @@ pub async fn search(
     let keyword = format!(
         "{} {}",
         query.query_text.as_deref().unwrap_or(&query.title).trim(),
-        query.artist.trim()
+        query.artist_text.as_deref().unwrap_or(&query.artist).trim()
     )
     .trim()
     .to_string();
@@ -234,9 +246,9 @@ pub async fn search(
         )
         .await
         .map_err(map_http_err)?;
-    let search_val = decode_eapi_json(&search_resp);
+    let search_val = decode_reply(search_resp).map_err(map_http_err)?;
 
-    let primary_rejected = matches!(search_val["code"].as_i64(), Some(code) if code != 200);
+    let primary_rejected = !code_ok(&search_val);
     let mut songs: Vec<Value> = search_val["result"]["songs"]
         .as_array()
         .cloned()
@@ -247,6 +259,7 @@ pub async fn search(
 
     let lyric_url = env_endpoint("LRC_EMBEDDER_TEST_NETEASE_LYRIC_URL", NETEASE_LYRIC_URL);
     let mut out: Vec<ProviderSearchCandidate> = Vec::new();
+    let mut lyric_error: Option<(ProviderErrorCode, String)> = None;
     for song in songs.iter().take(4) {
         let Some(song_id) = song["id"].as_i64() else {
             continue;
@@ -267,8 +280,7 @@ pub async fn search(
         });
         let lrc_params = encrypt_netease_eapi_params("/api/song/lyric/v1", &lrc_payload.to_string());
 
-        let mut lyrics: Option<NeteaseLyrics> = None;
-        match http
+        let reply = match http
             .post_form(
                 &lyric_url,
                 &format!("params={lrc_params}"),
@@ -277,18 +289,34 @@ pub async fn search(
             )
             .await
         {
-            Ok(lrc_resp) => {
-                lyrics = parse_lyric_payload(&decode_eapi_json(&lrc_resp));
-            }
+            Ok(lrc_resp) => decode_reply(lrc_resp),
+            Err(e) => Err(e),
+        };
+        let lyrics = match reply {
+            Ok(val) if code_ok(&val) => parse_lyric_payload(&val),
+            // Only a reachable reply carrying a non-200 code may use the public fallback.
+            Ok(_) => match fallback_lyric(song_id, &headers, http).await {
+                Ok(val) if code_ok(&val) => parse_lyric_payload(&val),
+                Ok(val) => {
+                    lyric_error = Some(rejected_error(&val));
+                    None
+                }
+                Err(e) => {
+                    if must_fail_fast(&e) {
+                        return Err(map_http_err(e));
+                    }
+                    lyric_error = Some(map_http_err(e));
+                    None
+                }
+            },
             Err(e) => {
                 if must_fail_fast(&e) {
                     return Err(map_http_err(e));
                 }
+                lyric_error = Some(map_http_err(e));
+                None
             }
-        }
-        if lyrics.is_none() {
-            lyrics = fallback_lyric(song_id, &headers, http).await?;
-        }
+        };
         let Some(lyrics) = lyrics else {
             continue;
         };
@@ -329,5 +357,8 @@ pub async fn search(
         out.push(cand);
     }
 
-    Ok((out, false))
+    match lyric_error {
+        Some(err) if out.is_empty() => Err(err),
+        _ => Ok((out, false)),
+    }
 }

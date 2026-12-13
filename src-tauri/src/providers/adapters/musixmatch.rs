@@ -477,8 +477,9 @@ pub async fn search_with_urls(
         urlencoding::encode(app_id),
         urlencoding::encode(token)
     );
-    if !query.artist.trim().is_empty() {
-        search_url.push_str(&format!("&q_artist={}", urlencoding::encode(query.artist.trim())));
+    let q_artist = query.artist_text.as_deref().unwrap_or(&query.artist).trim();
+    if !q_artist.is_empty() {
+        search_url.push_str(&format!("&q_artist={}", urlencoding::encode(q_artist)));
     }
 
     let Some(search_val) = signed_mxm_get(&search_url, web_origin, date_override, http).await? else {

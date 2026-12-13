@@ -190,7 +190,7 @@ pub async fn search_videos(
     let q_str = format!(
         "{} {}",
         query.query_text.as_deref().unwrap_or(&query.title).trim(),
-        query.artist.trim()
+        query.artist_text.as_deref().unwrap_or(&query.artist).trim()
     )
     .trim()
     .to_string();
@@ -430,7 +430,7 @@ pub async fn search_lyrics(
                 }
             }
             Err(e) => {
-                if e.is_connect_or_dns_failure() {
+                if e.is_transport_failure() {
                     return Err(map_http_err(e));
                 }
             }

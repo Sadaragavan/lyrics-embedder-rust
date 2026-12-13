@@ -148,7 +148,7 @@ pub async fn search(
 ) -> ProviderResult {
     let base = get_base_url();
     let title = query.query_text.as_deref().unwrap_or(&query.title).trim();
-    let artist = query.artist.trim();
+    let artist = query.artist_text.as_deref().unwrap_or(&query.artist).trim();
     if title.is_empty() {
         return Ok((Vec::new(), false));
     }

@@ -26,7 +26,11 @@ use crate::auth::webview_session::{should_allow_popup_url, CookiePair};
 use crate::auth::ytmusic_webview::extract_authenticated_ytm_cookie_header;
 use crate::library::scanner::scan_library_folders;
 use crate::logging::{sanitize_log_message, write_log_line_to_paths};
-use crate::lyrics::{compute_lyric_fingerprint, parse_lyrics, serialize_lyrics};
+use crate::lyrics::{
+    build_evaluated_candidate, check_timestamp_sanity, compute_lyric_fingerprint,
+    deduplicate_and_sort_candidates, detect_part_number_mismatch, extract_part_numbers,
+    parse_lyrics, serialize_lyrics, EvaluatedCandidateDraft,
+};
 use crate::persistence::dpapi::{DpapiAdapter, SystemDpapiAdapter};
 use crate::persistence::settings_store::validate_boidu_base_url;
 use crate::persistence::{
@@ -44,19 +48,21 @@ use crate::providers::adapters::{
 };
 use crate::providers::http_client::ProviderHttpClient;
 use crate::providers::orchestrator::{
-    run_single_provider, search_track_with_priority, split_trailing_by_artist,
-    strip_known_artist_suffix, OrchestratorConfig,
+    merge_retry_result, query_variants, run_single_provider, search_track_with_priority,
+    split_trailing_by_artist, strip_known_artist_suffix, OrchestratorConfig,
 };
 use crate::providers::qrc_crypto::{
     decode_kugou_krc_bytes, decode_qqmusic_qrc_hex, decrypt_netease_eapi_bytes,
     encrypt_netease_eapi_params,
 };
 use crate::providers::search_cache::{build_search_cache_key, LyricsSearchCache};
+use crate::services::batch_service::BatchService;
 use crate::services::network_blocker::NetworkBlockerService;
 use crate::state::AppState;
 use crate::types::{
-    AudioFormat, DraftEntry, LyricLayerRole, LyricType, ProviderConfig, ProviderErrorCode,
-    ProviderId, ProviderSearchQuery, RemoveLyricInput, SaveMode, SecretKeyName,
+    AppSettings, AudioFormat, BatchSaveTrackInput, DraftEntry, LyricLayerRole, LyricType,
+    ProviderConfig, ProviderErrorCode, ProviderId, ProviderSearchCandidate, ProviderSearchQuery,
+    ProviderSearchResult, RemoveLyricInput, SaveMode, SecretKeyName,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -729,6 +735,7 @@ async fn test_limusic_and_lrclib_offline_adapters() {
             album: None,
             duration_sec: Some(180.0),
             query_text: None,
+            artist_text: None,
             youtube_video_id: None,
             youtube_match_confidence: None,
         },
@@ -746,6 +753,7 @@ async fn test_limusic_and_lrclib_offline_adapters() {
             album: None,
             duration_sec: Some(180.0),
             query_text: None,
+            artist_text: None,
             youtube_video_id: Some("vid123".into()),
             youtube_match_confidence: Some("unsure".into()),
         },
@@ -773,6 +781,7 @@ async fn test_limusic_and_lrclib_offline_adapters() {
             album: None,
             duration_sec: Some(180.0),
             query_text: None,
+            artist_text: None,
             youtube_video_id: None,
             youtube_match_confidence: None,
         },
@@ -991,6 +1000,7 @@ async fn test_boidu_unison_and_musixmatch_auth_offline() {
         album: None,
         duration_sec: Some(180.0),
         query_text: None,
+        artist_text: None,
         youtube_video_id: None,
         youtube_match_confidence: None,
     };
@@ -1168,6 +1178,7 @@ async fn test_musixmatch_web_signing_decoy_and_search_offline() {
         album: None,
         duration_sec: Some(284.0),
         query_text: None,
+        artist_text: None,
         youtube_video_id: None,
         youtube_match_confidence: None,
     };
@@ -1340,6 +1351,7 @@ async fn test_musixmatch_web_signing_decoy_and_search_offline() {
         album: None,
         duration_sec: Some(180.0),
         query_text: None,
+        artist_text: None,
         youtube_video_id: None,
         youtube_match_confidence: None,
     };
@@ -1364,6 +1376,7 @@ async fn test_musixmatch_web_signing_decoy_and_search_offline() {
         album: None,
         duration_sec: Some(180.0),
         query_text: None,
+        artist_text: None,
         youtube_video_id: None,
         youtube_match_confidence: None,
     };
@@ -1391,6 +1404,7 @@ async fn test_musixmatch_web_signing_decoy_and_search_offline() {
         album: None,
         duration_sec: Some(180.0),
         query_text: None,
+        artist_text: None,
         youtube_video_id: None,
         youtube_match_confidence: None,
     };
@@ -1620,6 +1634,7 @@ fn offline_query(title: &str, artist: &str, duration_sec: Option<f64>) -> Provid
         album: None,
         duration_sec,
         query_text: None,
+        artist_text: None,
         youtube_video_id: None,
         youtube_match_confidence: None,
     }
@@ -2280,7 +2295,513 @@ async fn test_orchestrator_suppression_neutral_skip_and_query_safety() {
     assert_eq!(split_title, "Stand by Me");
     assert_eq!(split_artist, "Ben E. King");
 
-    // 5. Cache keys carry the v2 token so stale 0-candidate entries cannot be reused.
+    // 5. Cache keys carry the v3 token so stale 0-candidate entries cannot be reused.
     let key = build_search_cache_key(ProviderId::Kugou, &query, tolerance, false);
-    assert!(key.starts_with("[\"v2\","), "cache key must start with v2: {key}");
+    assert!(key.starts_with("[\"v3\","), "cache key must start with v3: {key}");
+}
+
+// ---------------------------------------------------------------------------
+// Ranking, query variants, retry merge, batch cancel and error propagation
+// ---------------------------------------------------------------------------
+
+fn evaluated(
+    id: &str,
+    provider: ProviderId,
+    title: &str,
+    duration_sec: Option<f64>,
+    raw_lyrics: &str,
+    query: &ProviderSearchQuery,
+) -> ProviderSearchCandidate {
+    build_evaluated_candidate(
+        EvaluatedCandidateDraft {
+            id: id.to_string(),
+            provider,
+            title: title.to_string(),
+            artist: query.artist.clone(),
+            album: String::new(),
+            duration_sec,
+            raw_lyrics: raw_lyrics.to_string(),
+            layers: None,
+            attribution: None,
+            source_url: None,
+            video_id: None,
+            credit_notes: None,
+            explicit_lyric_type: None,
+            override_check_reasons: Vec::new(),
+            force_likely_match: None,
+        },
+        query,
+        5.0,
+    )
+}
+
+fn single_provider_settings(ids: &[ProviderId]) -> AppSettings {
+    let mut settings = create_default_settings();
+    settings.providers = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| ProviderConfig {
+            id: *id,
+            enabled: true,
+            priority: (i + 1) as u32,
+        })
+        .collect();
+    settings
+}
+
+fn normal_run(query: ProviderSearchQuery, ids: &[ProviderId]) -> OrchestratorConfig {
+    OrchestratorConfig {
+        track_id: "track".to_string(),
+        file_path: None,
+        query,
+        settings: single_provider_settings(ids),
+        secrets: ResolvedSecrets::default(),
+        bypass_cache: false,
+        cancel_flag: Arc::new(AtomicBool::new(false)),
+        hold_synced_for_word: false,
+        blocked_fingerprints: HashSet::new(),
+        only_providers: None,
+    }
+}
+
+fn offline_http() -> ProviderHttpClient {
+    ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()))
+}
+
+fn set_kugou_env(env: &mut ProviderTestEnv, base: &str) {
+    for (key, path) in [
+        ("LRC_EMBEDDER_TEST_KUGOU_SEARCH_URL", "search"),
+        ("LRC_EMBEDDER_TEST_KUGOU_DOWNLOAD_URL", "download"),
+        ("LRC_EMBEDDER_TEST_KUGOU_COMPLEXSEARCH_URL", "complexsearch"),
+        ("LRC_EMBEDDER_TEST_KUGOU_KRCS_URL", "krcs"),
+    ] {
+        env.set(key, &format!("{base}/{path}"));
+    }
+}
+
+#[test]
+fn test_matching_part_number_and_timestamp_sanity() {
+    assert_eq!(extract_part_numbers("Song Pt. II, Vol.3 #4"), [2, 3, 4].into());
+    assert!(extract_part_numbers("Partial Mix, the party").is_empty());
+    assert!(detect_part_number_mismatch("Story Part 1", "Story Pt. I").is_none());
+    assert!(detect_part_number_mismatch("Story Part 1", "Story").is_none());
+    assert!(detect_part_number_mismatch("Story Part 1", "Story Part 2").is_some());
+
+    let query = offline_query("Story Part 1", "Artist", Some(100.0));
+    let wrong = evaluated(
+        "a",
+        ProviderId::Lrclib,
+        "Story Part 2",
+        Some(100.0),
+        "[00:01.00]One\n[00:02.00]Two",
+        &query,
+    );
+    assert!(wrong.part_number_mismatch.is_some());
+    assert!(!wrong.likely_match);
+
+    let late = evaluated(
+        "b",
+        ProviderId::Lrclib,
+        "Story Part 1",
+        Some(100.0),
+        "[00:01.00]One\n[01:46.00]Past the end",
+        &query,
+    );
+    assert!(late.timestamp_sanity_issues.is_some());
+    assert!(!late.likely_match);
+
+    let stuck = parse_lyrics("[00:05.00]One\n[00:05.00]Two\n[00:05.00]Three");
+    let repeated = crate::types::LyricDocument {
+        lines: vec![stuck.lines[0].clone(), stuck.lines[0].clone()],
+        ..stuck
+    };
+    assert!(check_timestamp_sanity(&repeated, Some(100.0)).is_some());
+    assert!(check_timestamp_sanity(&parse_lyrics("plain text"), Some(100.0)).is_none());
+}
+
+#[test]
+fn test_dedup_sort_prefers_closer_duration() {
+    let query = offline_query("Song", "Artist", Some(200.0));
+    let make = |id: &str, provider, duration, line: &str| {
+        evaluated(id, provider, "Song", duration, &format!("[00:01.00]{line}"), &query)
+    };
+    let priority = [(ProviderId::Kugou, 1), (ProviderId::Lrclib, 2)].into();
+    let sorted = deduplicate_and_sort_candidates(
+        vec![
+            make("unknown", ProviderId::Kugou, None, "a"),
+            make("far", ProviderId::Kugou, Some(204.0), "b"),
+            make("near", ProviderId::Kugou, Some(202.0), "c"),
+            make("exact", ProviderId::Lrclib, Some(200.5), "d"),
+        ],
+        &priority,
+    );
+    let ids: Vec<&str> = sorted.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["exact", "near", "far", "unknown"]);
+}
+
+#[test]
+fn test_query_variants_are_deduped_and_bounded() {
+    let noisy = offline_query("Song (Remastered) feat. Guest", "First, Second", Some(200.0));
+    let variants = query_variants(&noisy);
+    assert!(!variants.is_empty() && variants.len() <= 4);
+    let mut keywords: Vec<(Option<String>, Option<String>)> = variants
+        .iter()
+        .map(|v| (v.query_text.clone(), v.artist_text.clone()))
+        .collect();
+    let total = keywords.len();
+    keywords.sort();
+    keywords.dedup();
+    assert_eq!(keywords.len(), total);
+    assert!(variants
+        .iter()
+        .all(|v| v.title == noisy.title && v.artist == noisy.artist));
+
+    let clean = query_variants(&offline_query("Song", "Artist", None));
+    assert_eq!(clean.len(), 1);
+    assert_eq!(clean[0].artist_text.as_deref(), Some(""));
+
+    let mut by = offline_query("Stand by Me", "Ben E. King", None);
+    by.query_text = Some("Stand by Me".to_string());
+    assert!(query_variants(&by)
+        .iter()
+        .all(|v| v.query_text.as_deref() == Some("Stand by Me")));
+
+    // `artist_text` is part of the v3 cache key, including the difference between unset and empty.
+    let base = offline_query("Song", "Artist", None);
+    let mut empty_artist = base.clone();
+    empty_artist.artist_text = Some(String::new());
+    let key = |q: &ProviderSearchQuery| build_search_cache_key(ProviderId::Kugou, q, 5.0, false);
+    assert!(key(&base).starts_with("[\"v3\","));
+    assert_ne!(key(&base), key(&empty_artist));
+}
+
+#[tokio::test]
+async fn test_orchestrator_query_variants_only_after_ok_empty() {
+    let mut env = ProviderTestEnv::new();
+    let payload = build_krc1_payload("[1000,500]<0,200,0>Hi");
+    let server = spawn_loopback(32, move |req| {
+        let line = req.lines().next().unwrap_or("");
+        if line.contains("/download") {
+            (200, kugou_download_json(&payload, 1))
+        } else if line.contains("/complexsearch") {
+            (200, r#"{"data":{"lists":[]}}"#.to_string())
+        } else if line.contains("Remastered") {
+            (200, r#"{"candidates":[]}"#.to_string())
+        } else {
+            (
+                200,
+                r#"{"candidates":[{"id":"1","accesskey":"k","song":"Song","singer":"Artist","duration":200000}]}"#
+                    .to_string(),
+            )
+        }
+    });
+    set_kugou_env(&mut env, &server.base_url);
+    let cache = LyricsSearchCache::new(&make_temp_dir("variants"));
+
+    let response = search_track_with_priority(
+        normal_run(
+            offline_query("Song (Remastered)", "Artist", Some(200.0)),
+            &[ProviderId::Kugou],
+        ),
+        &cache,
+        &offline_http(),
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].candidates.len(), 1);
+    assert_eq!(response.merged_candidates.len(), 1);
+    // The first looser variant succeeded, so no further variant was sent.
+    assert_eq!(server.request_lines("/download").len(), 1);
+    assert_eq!(server.request_lines("/search?").len(), 3);
+}
+
+#[tokio::test]
+async fn test_orchestrator_no_variant_after_transport_failure() {
+    let mut env = ProviderTestEnv::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = attempts.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut socket) = stream else { continue };
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = read_http_request(&mut socket);
+        }
+    });
+    set_kugou_env(&mut env, &base);
+    let cache = LyricsSearchCache::new(&make_temp_dir("no-variant"));
+    let query = offline_query("Song (Remastered)", "Artist", Some(200.0));
+    let key = build_search_cache_key(ProviderId::Kugou, &query, 5.0, false);
+
+    let response = search_track_with_priority(
+        normal_run(query, &[ProviderId::Kugou]),
+        &cache,
+        &offline_http(),
+        |_| {},
+    )
+    .await;
+
+    assert!(!response.results[0].ok);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(cache.get(&key).is_none());
+}
+
+#[tokio::test]
+async fn test_orchestrator_no_variant_after_neutral_skip() {
+    let mut env = ProviderTestEnv::new();
+    let limusic_server = spawn_loopback(8, |_req| (200, "{}".to_string()));
+    env.set("LRC_EMBEDDER_TEST_LIMUSIC_URL", &limusic_server.base_url);
+    let cache = LyricsSearchCache::new(&make_temp_dir("neutral"));
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+
+    let response = search_track_with_priority(
+        normal_run(
+            offline_query("Song (Remastered)", "Artist", Some(200.0)),
+            &[ProviderId::Limusic, ProviderId::Musixmatch],
+        ),
+        &cache,
+        &offline_http(),
+        |_| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    )
+    .await;
+
+    assert!(response.results.iter().all(|r| r.skipped_reason.is_some()));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(limusic_server.hits(), 0);
+}
+
+#[tokio::test]
+async fn test_transport_and_http_failures_are_errors_and_never_cached() {
+    let mut env = ProviderTestEnv::new();
+    let http = offline_http();
+    let cache = LyricsSearchCache::new(&make_temp_dir("errors"));
+    let query = offline_query("Song", "Artist", Some(200.0));
+    let dead = format!("http://127.0.0.1:{}", reserve_closed_port());
+
+    for key in [
+        "LRC_EMBEDDER_TEST_QQMUSIC_URL",
+        "LRC_EMBEDDER_TEST_NETEASE_SEARCH_URL",
+    ] {
+        env.set(key, &dead);
+    }
+    for id in [ProviderId::Qqmusic, ProviderId::Netease] {
+        let result = run_single_provider(
+            id,
+            &query,
+            &single_provider_settings(&[id]),
+            &ResolvedSecrets::default(),
+            &http,
+            &cache,
+            false,
+        )
+        .await;
+        assert!(!result.ok);
+        let key = build_search_cache_key(id, &query, 5.0, false);
+        assert!(cache.get(&key).is_none(), "{} cached a failure", id.as_str());
+    }
+
+    // QQ: a rejecting primary followed by empty fallbacks is an error, not "no results".
+    let qq = spawn_loopback(16, |req| {
+        let line = req.lines().next().unwrap_or("");
+        if req.contains("DoSearchForQQMusicDesktop") {
+            (500, "{}".to_string())
+        } else if line.contains("smartbox") {
+            (200, r#"{"data":{"song":{"itemlist":[]}}}"#.to_string())
+        } else {
+            (200, "{}".to_string())
+        }
+    });
+    env.set("LRC_EMBEDDER_TEST_QQMUSIC_URL", &qq.base_url);
+    env.set("LRC_EMBEDDER_TEST_QQMUSIC_FALLBACK_URL", &qq.base_url);
+    env.set(
+        "LRC_EMBEDDER_TEST_QQMUSIC_SMARTBOX_URL",
+        &format!("{}/smartbox", qq.base_url),
+    );
+    assert!(qqmusic::search(&query, 5.0, &http).await.is_err());
+
+    // QQ: a lyric fetch that cannot connect is an error too.
+    let qq_songs = spawn_loopback(16, |req| {
+        if req.contains("DoSearchForQQMusicDesktop") {
+            (
+                200,
+                r#"{"code":0,"req_0":{"code":0,"data":{"body":{"song":{"list":[{"id":1,"mid":"m","name":"Song","interval":200}]}}}}}"#
+                    .to_string(),
+            )
+        } else {
+            (500, "{}".to_string())
+        }
+    });
+    env.set("LRC_EMBEDDER_TEST_QQMUSIC_URL", &qq_songs.base_url);
+    env.set("LRC_EMBEDDER_TEST_QQMUSIC_LYRIC_URL", &dead);
+    assert!(qqmusic::search(&query, 5.0, &http).await.is_err());
+
+    // NetEase: an HTML error page is neither "no results" nor a reason to chain to the fallback.
+    let fallback = spawn_loopback(8, |_req| {
+        (200, r#"{"code":200,"result":{"songs":[]}}"#.to_string())
+    });
+    env.set("LRC_EMBEDDER_TEST_NETEASE_FALLBACK_SEARCH_URL", &fallback.base_url);
+    env.set("LRC_EMBEDDER_TEST_NETEASE_FALLBACK_LYRIC_URL", &fallback.base_url);
+    let html = spawn_loopback(4, |_req| (503, "<html>blocked</html>".to_string()));
+    env.set("LRC_EMBEDDER_TEST_NETEASE_SEARCH_URL", &html.base_url);
+    let secrets = ResolvedSecrets::default();
+    assert!(netease::search(&query, 5.0, &secrets, &http).await.is_err());
+    assert_eq!(fallback.hits(), 0);
+
+    // A 200 reply with no lyric text stays on the primary endpoint.
+    let quiet = spawn_loopback(8, |req| {
+        if req.lines().next().unwrap_or("").contains("lyric") {
+            (200, r#"{"code":200}"#.to_string())
+        } else {
+            (
+                200,
+                r#"{"code":200,"result":{"songs":[{"id":7,"name":"Song","dt":200000}]}}"#.to_string(),
+            )
+        }
+    });
+    env.set("LRC_EMBEDDER_TEST_NETEASE_SEARCH_URL", &quiet.base_url);
+    env.set(
+        "LRC_EMBEDDER_TEST_NETEASE_LYRIC_URL",
+        &format!("{}/lyric", quiet.base_url),
+    );
+    let (found, _) = netease::search(&query, 5.0, &secrets, &http).await.unwrap();
+    assert!(found.is_empty());
+    assert_eq!(fallback.hits(), 0);
+
+    // An API rejection code does use the fallback.
+    let rejected = spawn_loopback(4, |_req| (200, r#"{"code":-460}"#.to_string()));
+    env.set("LRC_EMBEDDER_TEST_NETEASE_SEARCH_URL", &rejected.base_url);
+    assert!(netease::search(&query, 5.0, &secrets, &http).await.is_ok());
+    assert_eq!(fallback.hits(), 1);
+
+    // LyricsPlus: HTML 404 pages from every mirror are a proxy failure.
+    let parked = spawn_loopback(4, |_req| (404, "<html></html>".to_string()));
+    env.set("LRC_EMBEDDER_TEST_LYRICSPLUS_URL", &parked.base_url);
+    assert!(lyricsplus::search(&query, 5.0, &http).await.is_err());
+
+    // LyricsPlus: a word-timed echo of the original line is still an echo.
+    let echo = spawn_loopback(4, |_req| {
+        (
+            200,
+            r#"{"lyrics":[{"time":1000,"text":"Hello","transliteration":{"syllabus":[{"text":"Hel","time":1000},{"text":"lo","time":1200}]}}]}"#
+                .to_string(),
+        )
+    });
+    env.set("LRC_EMBEDDER_TEST_LYRICSPLUS_URL", &echo.base_url);
+    let (echoed, _) = lyricsplus::search(&query, 5.0, &http).await.unwrap();
+    assert!(layer_raw_lyrics(&echoed[0], "romanization").is_none());
+
+    // Kugou: an unreachable download host is an error.
+    let search = spawn_loopback(8, |_req| {
+        (
+            200,
+            r#"{"candidates":[{"id":"1","accesskey":"k","duration":200000}]}"#.to_string(),
+        )
+    });
+    set_kugou_env(&mut env, &search.base_url);
+    env.set("LRC_EMBEDDER_TEST_KUGOU_DOWNLOAD_URL", &dead);
+    assert!(kugou::search(&query, 5.0, &http).await.is_err());
+}
+
+#[test]
+fn test_retry_merge_reranks_and_applies_blacklist() {
+    let query = offline_query("Song", "Artist", Some(200.0));
+    let make = |id: &str, provider, duration, line: &str| {
+        evaluated(id, provider, "Song", Some(duration), &format!("[00:01.00]{line}"), &query)
+    };
+    let mut kept = make("kept", ProviderId::Lrclib, 203.0, "kept");
+    kept.sources = vec![ProviderId::Lrclib, ProviderId::Unison];
+    let blocked_old = make("blocked-old", ProviderId::Lrclib, 200.0, "bad old");
+    let blocked_new = make("blocked-new", ProviderId::Kugou, 200.0, "bad new");
+    let blocked: HashSet<String> = [&blocked_old, &blocked_new]
+        .iter()
+        .map(|c| compute_lyric_fingerprint(&c.raw_lyrics))
+        .collect();
+    let retried = ProviderSearchResult {
+        provider: ProviderId::Kugou,
+        ok: true,
+        candidates: vec![
+            blocked_new,
+            make("better", ProviderId::Kugou, 200.0, "better"),
+            make("dupe", ProviderId::Kugou, 203.0, "kept"),
+        ],
+        elapsed_ms: 1,
+        error_message: None,
+        error_code: None,
+        instrumental_detected: None,
+        skipped_reason: None,
+    };
+
+    let merged = merge_retry_result(
+        retried,
+        vec![kept, blocked_old],
+        &single_provider_settings(&[ProviderId::Kugou, ProviderId::Lrclib]),
+        &blocked,
+    );
+
+    let ids: Vec<&str> = merged.merged_candidates.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["better", "dupe"]);
+    assert_eq!(merged.result.candidates.len(), 2);
+    let sources = &merged.merged_candidates[1].sources;
+    for id in [ProviderId::Lrclib, ProviderId::Unison, ProviderId::Kugou] {
+        assert!(sources.contains(&id));
+    }
+}
+
+#[tokio::test]
+async fn test_batch_save_honors_cancel_and_releases_lock() {
+    let dir = make_temp_dir("batch-save");
+    let music = dir.join("lib");
+    fs::create_dir_all(&music).unwrap();
+    let items: Vec<BatchSaveTrackInput> = ["a", "b", "c"]
+        .iter()
+        .map(|name| {
+            let path = music.join(format!("{name}.wav"));
+            fs::write(&path, create_wav_bytes(100)).unwrap();
+            BatchSaveTrackInput {
+                track_id: (*name).to_string(),
+                file_path: path.to_string_lossy().to_string(),
+                raw_lyrics: "[00:01.00]Line".to_string(),
+                mode: Some(SaveMode::Sidecar),
+                line_roles: None,
+            }
+        })
+        .collect();
+
+    let drafts = DraftsStore::new(&dir);
+    let layers = LayerRecordStore::new(&dir, Arc::new(SystemDpapiAdapter));
+    let settings = SettingsStore::new(&dir).load();
+    let allowed = vec![music.to_string_lossy().to_string()];
+    let service = Arc::new(BatchService::new());
+    let canceller = service.clone();
+    let cancel_on_write: UnloadForSaveFn = Arc::new(move |_| {
+        canceller.cancel();
+        Box::pin(async {})
+    });
+
+    let results = service
+        .save_batch(items.clone(), &[], &allowed, &settings, &drafts, &layers, &cancel_on_write)
+        .await
+        .unwrap();
+
+    assert_eq!(results.len(), 3);
+    assert!(results[0].result.ok);
+    for skipped in &results[1..] {
+        assert!(!skipped.result.ok);
+        assert_eq!(skipped.result.error_message.as_deref(), Some("Canceled by user."));
+        assert!(skipped.updated_track.is_none());
+    }
+    assert!(!music.join("b.lrc").exists());
+
+    // The lock was released and the flag is reset for the next run.
+    let noop: UnloadForSaveFn = Arc::new(|_| Box::pin(async {}));
+    let again = service
+        .save_batch(items, &[], &allowed, &settings, &drafts, &layers, &noop)
+        .await
+        .unwrap();
+    assert!(again.iter().all(|r| r.result.ok));
 }

@@ -4,7 +4,7 @@ use crate::lyrics::{
     assemble_multilayer_candidate, build_evaluated_candidate, format_lrc_timestamp,
     format_word_timestamp, EvaluatedCandidateDraft,
 };
-use crate::providers::http_client::{HttpError, HttpErrorKind, ProviderHttpClient};
+use crate::providers::http_client::{HttpError, ProviderHttpClient};
 use crate::types::{
     LyricType, ProviderAttribution, ProviderErrorCode, ProviderId, ProviderSearchQuery,
 };
@@ -62,14 +62,6 @@ fn build_url(
     url
 }
 
-fn status_error(status: u16) -> HttpError {
-    HttpError {
-        kind: HttpErrorKind::Status(status),
-        message: format!("LyricsPlus HTTP status {status}"),
-        unreachable: false,
-    }
-}
-
 fn parse_total_duration(val: &Value) -> Option<f64> {
     match val {
         Value::Number(n) => n.as_f64().map(|v| if v > 1000.0 { v / 1000.0 } else { v }),
@@ -95,37 +87,38 @@ fn parse_total_duration(val: &Value) -> Option<f64> {
     }
 }
 
+/// Returns the romanization for a line, preferring word-timed syllables when present. The Latin
+/// echo check runs on the untimed text so timestamp tags cannot hide a duplicate.
 fn transliteration_text(item: &Value, original: &str) -> Option<String> {
     let tr = &item["transliteration"];
-    let raw = match tr {
-        Value::String(s) => s.clone(),
-        Value::Object(_) => {
-            if let Some(s) = tr["text"].as_str() {
-                s.to_string()
-            } else if let Some(syllables) = tr["syllabus"].as_array().filter(|a| !a.is_empty()) {
-                syllables
-                    .iter()
-                    .map(|sy| {
-                        let txt = sy["text"].as_str().unwrap_or("");
-                        match sy["time"].as_i64() {
-                            Some(ms) => format!("{}{}", format_word_timestamp(ms), txt),
-                            None => txt.to_string(),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("")
-            } else {
-                String::new()
+    let syllables = tr["syllabus"].as_array().filter(|a| !a.is_empty());
+
+    let (plain, rendered) = if let Some(syllables) = syllables {
+        let mut plain = String::new();
+        let mut rendered = String::new();
+        for sy in syllables {
+            let txt = sy["text"].as_str().unwrap_or("");
+            plain.push_str(txt);
+            if let Some(ms) = sy["time"].as_i64() {
+                rendered.push_str(&format_word_timestamp(ms));
             }
+            rendered.push_str(txt);
         }
-        _ => String::new(),
+        (plain, rendered)
+    } else {
+        let text = tr
+            .as_str()
+            .or_else(|| tr["text"].as_str())
+            .unwrap_or("")
+            .to_string();
+        (text.clone(), text)
     };
 
-    let text = raw.trim().to_string();
-    if text.is_empty() || text.eq_ignore_ascii_case(original.trim()) {
+    let plain = plain.trim();
+    if plain.is_empty() || plain.eq_ignore_ascii_case(original.trim()) {
         return None;
     }
-    Some(text)
+    Some(rendered.trim().to_string())
 }
 
 fn build_candidate(
@@ -230,7 +223,7 @@ pub async fn search(
     if title.is_empty() {
         return Ok((Vec::new(), false));
     }
-    let artist = query.artist.trim();
+    let artist = query.artist_text.as_deref().unwrap_or(&query.artist).trim();
     let album = query
         .album
         .as_deref()
@@ -256,7 +249,7 @@ pub async fn search(
             continue;
         }
         if resp.status >= 500 {
-            last_error = Some(status_error(resp.status));
+            last_error = Some(HttpError::status(resp.status));
             continue;
         }
 
@@ -277,22 +270,32 @@ pub async fn search(
                         return Ok((Vec::new(), false));
                     }
                     if !(200..300).contains(&retry_resp.status) {
-                        return Err(map_http_err(status_error(retry_resp.status)));
+                        return Err(map_http_err(HttpError::status(retry_resp.status)));
                     }
                     let val = retry_resp.json_value().map_err(map_http_err)?;
                     return build_candidate(&val, query, title, duration_tolerance_sec);
                 }
-                Err(_) => continue,
+                // An HTML 404 is a proxy or parking page, not an answer from the API.
+                Err(_) => {
+                    last_error = Some(HttpError::status(404));
+                    continue;
+                }
             }
         }
 
-        if !(200..300).contains(&resp.status) {
-            return Err(map_http_err(status_error(resp.status)));
-        }
-
         match parsed {
-            Ok(val) => return build_candidate(&val, query, title, duration_tolerance_sec),
-            Err(_) => continue,
+            Ok(val) if (200..300).contains(&resp.status) => {
+                return build_candidate(&val, query, title, duration_tolerance_sec)
+            }
+            Ok(_) => return Err(map_http_err(HttpError::status(resp.status))),
+            Err(err) => {
+                last_error = Some(if (200..300).contains(&resp.status) {
+                    err
+                } else {
+                    HttpError::status(resp.status)
+                });
+                continue;
+            }
         }
     }
 
