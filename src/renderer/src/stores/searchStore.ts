@@ -92,8 +92,12 @@ async function disableRegionBlocked(results: readonly ProviderSearchResult[]): P
   );
   // A cached answer returns instantly and says nothing about the connection.
   const online = results.some((r) => r.ok && !r.skippedReason && r.elapsedMs > 5);
-  if (!online) return;
-  for (const { provider } of blocked) {
+  if (online) await switchOffUnreachable(blocked.map((r) => r.provider));
+}
+
+/** Switches off sources that cannot be reached from here, saying so. */
+export async function switchOffUnreachable(providers: readonly ProviderId[]): Promise<void> {
+  for (const provider of providers) {
     const config = uiStore.getState().settings.providers.find((p) => p.id === provider);
     if (!config?.enabled) continue;
     await toggleProvider(provider);

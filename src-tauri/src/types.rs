@@ -634,6 +634,9 @@ pub struct BatchFetchItemResult {
     pub review_reasons: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_roles: Option<Vec<Vec<LyricLayerRole>>>,
+    /// Sources first found to be unreachable from this network while searching this track.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region_blocked: Option<Vec<ProviderId>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,13 +4,22 @@ import type {
   BatchSaveItemResult,
   BatchSaveTrackInput,
 } from '../../../shared/types';
+import { draftAutosaver } from '../services/draftAutosaver';
 import { getElectronApi } from '../services/electronBridge';
 import { createStore } from './createStore';
+import { discardTrackEdits } from './editorStore';
 import { upsertLibraryTrack } from './libraryStore';
+import { switchOffUnreachable } from './searchStore';
 import { addToast } from './uiStore';
+
+export type BatchScope = 'checked' | 'missing' | 'all';
 
 export interface BatchState {
   running: boolean;
+  /** What the progress strip is counting. */
+  phase?: 'fetch' | 'save';
+  /** Kept so that leaving the screen does not hide the results of a run. */
+  scope?: BatchScope;
   progress: BatchProgressUpdate | null;
   fetchResults: BatchFetchItemResult[];
   saveResults: BatchSaveItemResult[];
@@ -32,20 +41,30 @@ function ensureBatchProgressSub(): void {
   });
 }
 
+export function setBatchScope(scope: BatchScope): void {
+  batchStore.setState((s) => (s.scope === scope ? s : { ...s, scope }));
+}
+
+function startingProgress(total: number): BatchProgressUpdate {
+  return {
+    total,
+    completed: 0,
+    succeeded: 0,
+    failed: 0,
+    currentTrackId: null,
+    currentFileName: null,
+  };
+}
+
 export async function runBatchFetch(trackIds: readonly string[]): Promise<BatchFetchItemResult[]> {
   ensureBatchProgressSub();
   batchStore.setState((s) => ({
     ...s,
     running: true,
-    progress: {
-      total: trackIds.length,
-      completed: 0,
-      succeeded: 0,
-      failed: 0,
-      currentTrackId: null,
-      currentFileName: null,
-    },
+    phase: 'fetch',
+    progress: startingProgress(trackIds.length),
     fetchResults: [],
+    saveResults: [],
   }));
 
   try {
@@ -53,6 +72,7 @@ export async function runBatchFetch(trackIds: readonly string[]): Promise<BatchF
     batchStore.setState((s) => ({ ...s, running: false, fetchResults: results }));
     const okCount = results.filter((r) => r.status === 'matched').length;
     addToast('info', 'Batch fetch finished', `Matched ${okCount} of ${results.length} tracks.`);
+    await switchOffUnreachable(results.flatMap((r) => r.regionBlocked ?? []));
     return results;
   } catch (err) {
     batchStore.setState((s) => ({ ...s, running: false }));
@@ -65,19 +85,43 @@ export async function cancelBatchFetch(): Promise<void> {
   await getElectronApi().batchCancelFetch();
 }
 
-export async function runBatchSave(items: readonly BatchSaveTrackInput[]): Promise<BatchSaveItemResult[]> {
+export async function runBatchSave(
+  items: readonly BatchSaveTrackInput[],
+): Promise<BatchSaveItemResult[]> {
   ensureBatchProgressSub();
-  batchStore.setState((s) => ({ ...s, running: true, saveResults: [] }));
+  // A pending autosave must not write a draft back over the file being saved.
+  for (const item of items) draftAutosaver.cancelTrack(item.trackId);
+  batchStore.setState((s) => ({
+    ...s,
+    running: true,
+    phase: 'save',
+    progress: startingProgress(items.length),
+  }));
   try {
     const results = await getElectronApi().batchSaveLyrics([...items]);
     for (const item of results) {
       if (item.updatedTrack) {
         upsertLibraryTrack(item.updatedTrack);
       }
+      if (item.result.ok) {
+        discardTrackEdits(item.trackId);
+      } else {
+        draftAutosaver.scheduleTrackSave(item.trackId);
+      }
     }
-    batchStore.setState((s) => ({ ...s, running: false, saveResults: results }));
+    const saved = new Set(results.map((r) => r.trackId));
+    batchStore.setState((s) => ({
+      ...s,
+      running: false,
+      // Earlier saves stay listed, so they are not offered for writing again.
+      saveResults: [...s.saveResults.filter((r) => !saved.has(r.trackId)), ...results],
+    }));
     const okCount = results.filter((r) => r.result.ok).length;
-    addToast('success', 'Batch save complete', `Saved ${okCount} of ${results.length} tracks.`);
+    addToast(
+      okCount === results.length ? 'success' : 'warning',
+      'Batch save finished',
+      `Saved ${okCount} of ${results.length} tracks.`,
+    );
     return results;
   } catch (err) {
     batchStore.setState((s) => ({ ...s, running: false }));

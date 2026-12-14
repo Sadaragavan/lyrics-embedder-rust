@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -15,8 +15,75 @@ use crate::providers::orchestrator::{search_track_with_priority, OrchestratorCon
 use crate::providers::search_cache::LyricsSearchCache;
 use crate::types::{
     AppSettings, BatchFetchItemResult, BatchFetchStatus, BatchProgressUpdate, BatchSaveItemResult,
-    BatchSaveTrackInput, LyricType, ProviderSearchQuery, SaveResult, TrackInfo,
+    BatchSaveTrackInput, LyricType, ProviderErrorCode, ProviderId, ProviderSearchQuery,
+    ProviderSearchResult, SaveResult, TrackInfo,
 };
+
+/// Connection failures in a row after which a source is left out of the rest of a batch.
+const GIVE_UP_AFTER: u32 = 3;
+
+/// Tracks which sources cannot be reached, so a batch does not wait on them for every song.
+#[derive(Default)]
+struct SourceHealth {
+    misses: HashMap<ProviderId, u32>,
+    blocked: HashSet<ProviderId>,
+}
+
+/// An answer that came over the network, not from the cache or a skip.
+fn answered(result: &ProviderSearchResult) -> bool {
+    result.ok && result.skipped_reason.is_none() && result.elapsed_ms > 5
+}
+
+impl SourceHealth {
+    fn gave_up(&self, id: ProviderId) -> bool {
+        self.misses.get(&id).is_some_and(|n| *n >= GIVE_UP_AFTER)
+    }
+
+    /// Records one track's results and returns the sources newly found to be region blocked.
+    fn record(&mut self, results: &[ProviderSearchResult]) -> Vec<ProviderId> {
+        let mut newly_blocked = Vec::new();
+        // With no source answering at all, the computer may simply be offline.
+        if !results.iter().any(answered) {
+            return newly_blocked;
+        }
+        for r in results.iter().filter(|r| r.skipped_reason.is_none()) {
+            let misses = self.misses.entry(r.provider).or_default();
+            match r.error_code {
+                Some(ProviderErrorCode::RegionBlocked) => {
+                    *misses = GIVE_UP_AFTER;
+                    if self.blocked.insert(r.provider) {
+                        newly_blocked.push(r.provider);
+                    }
+                }
+                Some(ProviderErrorCode::Timeout | ProviderErrorCode::Network) => *misses += 1,
+                _ => *misses = 0,
+            }
+        }
+        newly_blocked
+    }
+}
+
+fn unmatched(track_id: &str, file_name: &str, status: BatchFetchStatus) -> BatchFetchItemResult {
+    BatchFetchItemResult {
+        track_id: track_id.to_string(),
+        file_name: file_name.to_string(),
+        status,
+        provider: None,
+        lyric_type: None,
+        raw_lyrics: None,
+        error_message: None,
+        review_reasons: None,
+        line_roles: None,
+        region_blocked: None,
+    }
+}
+
+fn canceled(track_id: &str, file_name: &str) -> BatchFetchItemResult {
+    BatchFetchItemResult {
+        error_message: Some("Canceled by user.".to_string()),
+        ..unmatched(track_id, file_name, BatchFetchStatus::Canceled)
+    }
+}
 
 pub struct BatchService {
     running: Mutex<bool>,
@@ -70,6 +137,7 @@ impl BatchService {
         let mut results = Vec::with_capacity(total);
         let mut succeeded = 0usize;
         let mut failed = 0usize;
+        let mut health = SourceHealth::default();
 
         for (idx, tid) in track_ids.iter().enumerate() {
             if self.cancel_flag.load(Ordering::SeqCst) {
@@ -79,17 +147,7 @@ impl BatchService {
                         .find(|t| &t.id == rem_id)
                         .map(|t| t.file_name.clone())
                         .unwrap_or_else(|| rem_id.clone());
-                    results.push(BatchFetchItemResult {
-                        track_id: rem_id.clone(),
-                        file_name: fname,
-                        status: BatchFetchStatus::Canceled,
-                        provider: None,
-                        lyric_type: None,
-                        raw_lyrics: None,
-                        error_message: Some("Canceled by user.".to_string()),
-                        review_reasons: None,
-                        line_roles: None,
-                    });
+                    results.push(canceled(rem_id, &fname));
                     failed += 1;
                 }
                 break;
@@ -98,15 +156,8 @@ impl BatchService {
             let Some(track) = tracks.iter().find(|t| &t.id == tid) else {
                 failed += 1;
                 results.push(BatchFetchItemResult {
-                    track_id: tid.clone(),
-                    file_name: tid.clone(),
-                    status: BatchFetchStatus::Error,
-                    provider: None,
-                    lyric_type: None,
-                    raw_lyrics: None,
                     error_message: Some("Track missing from library.".to_string()),
-                    review_reasons: None,
-                    line_roles: None,
+                    ..unmatched(tid, tid, BatchFetchStatus::Error)
                 });
                 continue;
             };
@@ -143,12 +194,17 @@ impl BatchService {
                 youtube_match_confidence: track.youtube_match_confidence.clone(),
             };
 
+            let mut track_settings = settings.clone();
+            for p in &mut track_settings.providers {
+                p.enabled &= !health.gave_up(p.id);
+            }
+
             let summary = search_track_with_priority(
                 OrchestratorConfig {
                     track_id: track.id.clone(),
                     file_path: Some(track.file_path.clone()),
                     query,
-                    settings: settings.clone(),
+                    settings: track_settings,
                     secrets: secrets.clone(),
                     bypass_cache: false,
                     cancel_flag: self.cancel_flag.clone(),
@@ -164,19 +220,13 @@ impl BatchService {
 
             if self.cancel_flag.load(Ordering::SeqCst) {
                 failed += 1;
-                results.push(BatchFetchItemResult {
-                    track_id: track.id.clone(),
-                    file_name: track.file_name.clone(),
-                    status: BatchFetchStatus::Canceled,
-                    provider: None,
-                    lyric_type: None,
-                    raw_lyrics: None,
-                    error_message: Some("Canceled by user.".to_string()),
-                    review_reasons: None,
-                    line_roles: None,
-                });
+                results.push(canceled(&track.id, &track.file_name));
                 continue;
             }
+
+            let region_blocked = Some(health.record(&summary.results)).filter(|b| !b.is_empty());
+            let unreachable = !summary.results.iter().any(|r| r.ok && r.skipped_reason.is_none())
+                && summary.results.iter().any(|r| !r.ok);
 
             if let Some(best) = summary
                 .merged_candidates
@@ -185,19 +235,17 @@ impl BatchService {
             {
                 let serialized = serialize_lyrics(&best.document, settings.keep_word_timestamps);
                 let line_roles = Some(extract_line_roles(&best.document));
+                let found = BatchFetchItemResult {
+                    provider: Some(best.provider),
+                    lyric_type: Some(best.lyric_type),
+                    raw_lyrics: Some(serialized),
+                    line_roles,
+                    region_blocked,
+                    ..unmatched(&track.id, &track.file_name, BatchFetchStatus::Matched)
+                };
                 if best.likely_match && best.lyric_type != LyricType::Plain {
                     succeeded += 1;
-                    results.push(BatchFetchItemResult {
-                        track_id: track.id.clone(),
-                        file_name: track.file_name.clone(),
-                        status: BatchFetchStatus::Matched,
-                        provider: Some(best.provider),
-                        lyric_type: Some(best.lyric_type),
-                        raw_lyrics: Some(serialized),
-                        error_message: None,
-                        review_reasons: None,
-                        line_roles,
-                    });
+                    results.push(found);
                 } else {
                     let mut reasons = best.check_reasons;
                     if best.lyric_type == LyricType::Plain && reasons.is_empty() {
@@ -205,30 +253,22 @@ impl BatchService {
                     }
                     failed += 1;
                     results.push(BatchFetchItemResult {
-                        track_id: track.id.clone(),
-                        file_name: track.file_name.clone(),
                         status: BatchFetchStatus::NeedsReview,
-                        provider: Some(best.provider),
-                        lyric_type: Some(best.lyric_type),
-                        raw_lyrics: Some(serialized),
-                        error_message: None,
                         review_reasons: Some(reasons),
-                        line_roles,
+                        ..found
                     });
                 }
             } else {
                 failed += 1;
-                results.push(BatchFetchItemResult {
-                    track_id: track.id.clone(),
-                    file_name: track.file_name.clone(),
-                    status: BatchFetchStatus::NoMatch,
-                    provider: None,
-                    lyric_type: None,
-                    raw_lyrics: None,
-                    error_message: None,
-                    review_reasons: None,
-                    line_roles: None,
-                });
+                let mut missed = BatchFetchItemResult {
+                    region_blocked,
+                    ..unmatched(&track.id, &track.file_name, BatchFetchStatus::NoMatch)
+                };
+                if unreachable {
+                    missed.status = BatchFetchStatus::Error;
+                    missed.error_message = Some("No lyric source could be reached.".to_string());
+                }
+                results.push(missed);
             }
         }
 
@@ -247,7 +287,7 @@ impl BatchService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn save_batch(
+    pub async fn save_batch<F>(
         &self,
         items: Vec<BatchSaveTrackInput>,
         tracks: &[TrackInfo],
@@ -256,7 +296,11 @@ impl BatchService {
         drafts_store: &DraftsStore,
         layer_records: &LayerRecordStore,
         unload_for_save: &UnloadForSaveFn,
-    ) -> anyhow::Result<Vec<BatchSaveItemResult>> {
+        on_progress: F,
+    ) -> anyhow::Result<Vec<BatchSaveItemResult>>
+    where
+        F: Fn(BatchProgressUpdate) + Send + Sync,
+    {
         {
             let mut lock = self.running.lock().await;
             if *lock {
@@ -266,7 +310,19 @@ impl BatchService {
             self.cancel_flag.store(false, Ordering::SeqCst);
         }
 
-        let mut out = Vec::with_capacity(items.len());
+        let total = items.len();
+        let mut out: Vec<BatchSaveItemResult> = Vec::with_capacity(total);
+        let progress = |out: &[BatchSaveItemResult], current: Option<(&str, &str)>| {
+            let succeeded = out.iter().filter(|r| r.result.ok).count();
+            on_progress(BatchProgressUpdate {
+                total,
+                completed: out.len(),
+                succeeded,
+                failed: out.len() - succeeded,
+                current_track_id: current.map(|c| c.0.to_string()),
+                current_file_name: current.map(|c| c.1.to_string()),
+            });
+        };
         for item in items {
             let file_name = std::path::Path::new(&item.file_path)
                 .file_name()
@@ -294,6 +350,7 @@ impl BatchService {
                 });
                 continue;
             }
+            progress(&out, Some((&item.track_id, &file_name)));
             let folder_path = tracks
                 .iter()
                 .find(|t| t.id == item.track_id)
@@ -341,6 +398,7 @@ impl BatchService {
             });
         }
 
+        progress(&out, None);
         let mut lock = self.running.lock().await;
         *lock = false;
         Ok(out)

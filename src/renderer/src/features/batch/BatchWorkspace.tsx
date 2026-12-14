@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   CheckSquare,
   Download,
@@ -10,8 +10,16 @@ import {
 } from 'lucide-react';
 import type { BatchSaveTrackInput } from '../../../../shared/types';
 import { ConfirmDialog } from '../dialogs/ConfirmDialog';
-import { batchStore, cancelBatchFetch, runBatchFetch, runBatchSave } from '../../stores/batchStore';
+import {
+  batchStore,
+  cancelBatchFetch,
+  runBatchFetch,
+  runBatchSave,
+  setBatchScope,
+  type BatchScope,
+} from '../../stores/batchStore';
 import { useStore } from '../../stores/createStore';
+import { editorStore } from '../../stores/editorStore';
 import {
   clearBatchChecks,
   libraryStore,
@@ -20,17 +28,17 @@ import {
 } from '../../stores/libraryStore';
 import { uiStore } from '../../stores/uiStore';
 
-type ScopeFilter = 'checked' | 'missing' | 'all';
-
 /** Batch fetch and embedding workspace with progress bar, review flags, and WAV sidecar handling. */
 export function BatchWorkspace() {
   const lib = useStore(libraryStore);
   const batch = useStore(batchStore);
   const saveMode = useStore(uiStore, (s) => s.settings.saveMode);
 
-  const [scope, setScope] = useState<ScopeFilter>(() =>
-    lib.checkedTrackIds.size > 0 ? 'checked' : 'missing',
+  const [scope, setScope] = useState<BatchScope>(
+    () => batch.scope ?? (lib.checkedTrackIds.size > 0 ? 'checked' : 'missing'),
   );
+  useEffect(() => setBatchScope(scope), [scope]);
+  const editor = useStore(editorStore);
   const [includeNeedsReview, setIncludeNeedsReview] = useState(false);
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
 
@@ -64,14 +72,22 @@ export function BatchWorkspace() {
     [lib.tracks],
   );
 
+  // A saved track stops being "missing", but stays listed so its outcome can be read.
+  const rows = useMemo(() => {
+    const inScope = new Set(targetTracks.map((t) => t.id));
+    return lib.tracks.filter((t) => inScope.has(t.id) || saveByTrackId.has(t.id));
+  }, [lib.tracks, targetTracks, saveByTrackId]);
+  const listedIds = useMemo(() => new Set(rows.map((t) => t.id)), [rows]);
+
+  // Only what is listed, and not already written, is offered for saving.
   const savableItems: BatchSaveTrackInput[] = useMemo(() => {
     const items: BatchSaveTrackInput[] = [];
     for (const res of batch.fetchResults) {
       const eligible =
         res.status === 'matched' || (includeNeedsReview && res.status === 'needs_review');
-      if (!eligible || !res.rawLyrics) continue;
+      if (!eligible || !res.rawLyrics || saveByTrackId.get(res.trackId)?.result.ok) continue;
       const track = trackById.get(res.trackId);
-      if (!track) continue;
+      if (!track || !listedIds.has(track.id)) continue;
       items.push({
         trackId: track.id,
         filePath: track.filePath,
@@ -81,7 +97,11 @@ export function BatchWorkspace() {
       });
     }
     return items;
-  }, [batch.fetchResults, includeNeedsReview, saveMode, trackById]);
+  }, [batch.fetchResults, includeNeedsReview, saveMode, trackById, saveByTrackId, listedIds]);
+
+  const unsavedEditCount = savableItems.filter(
+    (i) => editor.sessionsByTrackId[i.trackId]?.dirty || editor.draftsByTrackId[i.trackId],
+  ).length;
 
   const embeddedCount = savableItems.filter((i) => i.mode !== 'sidecar').length;
   const sidecarCount = savableItems.filter((i) => i.mode !== 'embedded').length;
@@ -161,6 +181,7 @@ export function BatchWorkspace() {
                 key={key}
                 type="button"
                 onClick={() => setScope(key)}
+                aria-pressed={scope === key}
                 className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
                   scope === key
                     ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
@@ -220,13 +241,16 @@ export function BatchWorkspace() {
                 )}
                 <span>
                   {batch.running
-                    ? `Processing ${batch.progress.currentFileName ?? '...'}`
-                    : 'Batch complete'}
+                    ? `${batch.phase === 'save' ? 'Saving' : 'Searching'} ${batch.progress.currentFileName ?? '...'}`
+                    : batch.phase === 'save'
+                      ? 'Save complete'
+                      : 'Search complete'}
                 </span>
               </span>
               <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-                {batch.progress.completed}/{batch.progress.total} ({pct}%) · Matched{' '}
-                {batch.progress.succeeded} · Unmatched/Err {batch.progress.failed}
+                {batch.progress.completed}/{batch.progress.total} ({pct}%) ·{' '}
+                {batch.phase === 'save' ? 'Saved' : 'Matched'} {batch.progress.succeeded} ·{' '}
+                {batch.phase === 'save' ? 'Failed' : 'Unmatched/Err'} {batch.progress.failed}
               </span>
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
@@ -241,7 +265,7 @@ export function BatchWorkspace() {
 
       {/* Track Queue & Results Table */}
       <div className="flex-1 overflow-y-auto p-4">
-        {targetTracks.length === 0 ? (
+        {rows.length === 0 ? (
           <div className="flex h-48 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] text-center text-xs text-[var(--text-muted)]">
             {scope === 'checked'
               ? 'No checked tracks. Toggle Multi-Select in the sidebar or switch scope to Missing.'
@@ -249,7 +273,7 @@ export function BatchWorkspace() {
           </div>
         ) : (
           <div className="space-y-1.5">
-            {targetTracks.map((track) => {
+            {rows.map((track) => {
               const res = resultByTrackId.get(track.id);
               const saved = saveByTrackId.get(track.id);
               const isChecked = lib.checkedTrackIds.has(track.id);
@@ -350,7 +374,11 @@ export function BatchWorkspace() {
         open={confirmSaveOpen}
         danger
         title={`Overwrite ${savableItems.length} file(s)?`}
-        message={`${embeddedCount} item(s) will write embedded tags and ${sidecarCount} will write .lrc sidecars. Existing lyrics in those places are replaced.`}
+        message={`${embeddedCount} item(s) will write embedded tags and ${sidecarCount} will write .lrc sidecars. Existing lyrics in those places are replaced.${
+          unsavedEditCount > 0
+            ? ` Unsaved edits on ${unsavedEditCount} of these tracks will be discarded.`
+            : ''
+        }`}
         confirmLabel="Overwrite files"
         onCancel={() => setConfirmSaveOpen(false)}
         onConfirm={() => {

@@ -62,9 +62,11 @@ use crate::services::batch_service::BatchService;
 use crate::services::network_blocker::NetworkBlockerService;
 use crate::state::AppState;
 use crate::types::{
-    AppSettings, AudioFormat, BatchSaveTrackInput, DraftEntry, LyricLayerRole, LyricType,
+    AppSettings, AudioFormat, BatchFetchItemResult, BatchFetchStatus, BatchProgressUpdate,
+    BatchSaveTrackInput, DraftEntry, LyricLayerRole, LyricSourceKind, LyricStatusBadge, LyricType,
     ProviderConfig, ProviderErrorCode, ProviderId, ProviderSearchCandidate, ProviderSearchQuery,
-    PriorityEntry, ProviderSearchResult, RemoveLyricInput, SaveMode, SecretKeyName,
+    PriorityEntry, ProviderSearchResult, RemoveLyricInput, SaveMode, SecretKeyName, TrackInfo,
+    TrackMetadata,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -2836,7 +2838,7 @@ async fn test_batch_save_honors_cancel_and_releases_lock() {
     });
 
     let results = service
-        .save_batch(items.clone(), &[], &allowed, &settings, &drafts, &layers, &cancel_on_write)
+        .save_batch(items.clone(), &[], &allowed, &settings, &drafts, &layers, &cancel_on_write, |_| {})
         .await
         .unwrap();
 
@@ -2852,10 +2854,265 @@ async fn test_batch_save_honors_cancel_and_releases_lock() {
     // The lock was released and the flag is reset for the next run.
     let noop: UnloadForSaveFn = Arc::new(|_| Box::pin(async {}));
     let again = service
-        .save_batch(items, &[], &allowed, &settings, &drafts, &layers, &noop)
+        .save_batch(items, &[], &allowed, &settings, &drafts, &layers, &noop, |_| {})
         .await
         .unwrap();
     assert!(again.iter().all(|r| r.result.ok));
+}
+
+fn batch_track(dir: &Path, id: &str, title: &str) -> TrackInfo {
+    let path = dir.join(format!("{id}.wav"));
+    fs::write(&path, create_wav_bytes(100)).unwrap();
+    TrackInfo {
+        id: id.to_string(),
+        file_path: path.to_string_lossy().to_string(),
+        file_name: format!("{id}.wav"),
+        folder_path: dir.to_string_lossy().to_string(),
+        format: AudioFormat::Wav,
+        file_size_bytes: 244,
+        modified_at_ms: 0,
+        sidecar_modified_at_ms: None,
+        metadata: TrackMetadata {
+            title: title.to_string(),
+            artist: "Batch Artist".to_string(),
+            album: String::new(),
+            album_artist: String::new(),
+            duration_sec: 180.0,
+            track_number: None,
+            year: None,
+        },
+        embedded_lyrics_raw: None,
+        extra_lyric_tags: Vec::new(),
+        sidecar_lrc_path: None,
+        sidecar_lyrics_raw: None,
+        active_lyrics: parse_lyrics(""),
+        status: LyricStatusBadge {
+            lyric_type: LyricType::Empty,
+            source: LyricSourceKind::None,
+            has_embedded: false,
+            has_sidecar: false,
+            extra_tag_count: 0,
+        },
+        is_read_only: None,
+        saved_line_roles: None,
+        layer_role_status: None,
+        ambiguous_role_options: None,
+        youtube_video_id: None,
+        youtube_match_confidence: None,
+        youtube_match_confirmed: None,
+    }
+}
+
+/// Answers like LRCLIB: timed lyrics for "Song n", untimed for "Plain", nothing otherwise.
+fn batch_lrclib_reply(request: &str) -> (u16, String) {
+    let line = request.lines().next().unwrap_or("");
+    let title = ["Song%201", "Song%202", "Song%203", "Song%204", "Song%205", "Plain"]
+        .into_iter()
+        .find(|t| line.contains(t));
+    // A real answer takes a moment; an instant one is read as coming from the cache.
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let Some(title) = title else {
+        return if line.contains("/get?") {
+            (404, "{}".to_string())
+        } else {
+            (200, "[]".to_string())
+        };
+    };
+    let name = title.replace("%20", " ");
+    let synced = if name == "Plain" {
+        "null".to_string()
+    } else {
+        format!(r#""[00:01.00]{name} line""#)
+    };
+    let record = format!(
+        r#"{{"id":1,"trackName":"{name}","artistName":"Batch Artist","albumName":"","duration":180,"instrumental":false,"plainLyrics":"{name} line","syncedLyrics":{synced}}}"#
+    );
+    if line.contains("/get?") {
+        (200, record)
+    } else {
+        (200, format!("[{record}]"))
+    }
+}
+
+struct BatchRun {
+    dir: PathBuf,
+    settings: AppSettings,
+    http: ProviderHttpClient,
+}
+
+impl BatchRun {
+    fn new(tag: &str) -> Self {
+        let dir = make_temp_dir(tag);
+        let mut settings = SettingsStore::new(&dir).load();
+        settings
+            .providers
+            .retain(|p| matches!(p.id, ProviderId::Netease | ProviderId::Lrclib));
+        for p in &mut settings.providers {
+            p.enabled = true;
+        }
+        Self {
+            dir,
+            settings,
+            http: ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env())),
+        }
+    }
+
+    async fn fetch(
+        &self,
+        service: &BatchService,
+        tracks: &[TrackInfo],
+        on_progress: impl Fn(BatchProgressUpdate) + Send + Sync,
+    ) -> Vec<BatchFetchItemResult> {
+        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        // A new cache each time, so an earlier run cannot answer for this one.
+        let cache = LyricsSearchCache::new(&make_temp_dir("batch-cache"));
+        service
+            .fetch_batch(
+                &ids,
+                tracks,
+                &self.settings,
+                &ResolvedSecrets::default(),
+                &cache,
+                &RemovedLyricsStore::new(&self.dir),
+                &self.http,
+                on_progress,
+            )
+            .await
+            .unwrap()
+    }
+}
+
+fn set_batch_netease(env: &mut ProviderTestEnv, base: &str) {
+    for key in [
+        "LRC_EMBEDDER_TEST_NETEASE_SEARCH_URL",
+        "LRC_EMBEDDER_TEST_NETEASE_LYRIC_URL",
+        "LRC_EMBEDDER_TEST_NETEASE_FALLBACK_SEARCH_URL",
+        "LRC_EMBEDDER_TEST_NETEASE_FALLBACK_LYRIC_URL",
+    ] {
+        env.set(key, base);
+    }
+}
+
+#[tokio::test]
+async fn test_batch_fetches_sorts_and_saves_a_queue_end_to_end() {
+    let mut env = ProviderTestEnv::new();
+    let lrclib = spawn_loopback(200, batch_lrclib_reply);
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &lrclib.base_url);
+    let netease = spawn_loopback(200, |_| (403, "forbidden".to_string()));
+    set_batch_netease(&mut env, &netease.base_url);
+
+    let run = BatchRun::new("batch-run");
+    let music = run.dir.join("lib");
+    fs::create_dir_all(&music).unwrap();
+    let tracks: Vec<TrackInfo> = [("t1", "Song 1"), ("t2", "Plain"), ("t3", "Unknown"), ("t4", "Song 2")]
+        .iter()
+        .map(|(id, title)| batch_track(&music, id, title))
+        .collect();
+    let service = BatchService::new();
+
+    let results = run.fetch(&service, &tracks, |_| {}).await;
+    let statuses: Vec<BatchFetchStatus> = results.iter().map(|r| r.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            BatchFetchStatus::Matched,
+            BatchFetchStatus::NeedsReview,
+            BatchFetchStatus::NoMatch,
+            BatchFetchStatus::Matched,
+        ]
+    );
+    // Each track gets its own words.
+    assert_eq!(results[0].raw_lyrics.as_deref(), Some("[00:01.00]Song 1 line"));
+    assert_eq!(results[3].raw_lyrics.as_deref(), Some("[00:01.00]Song 2 line"));
+
+    // A region block is reported once, and that source is not asked about later tracks.
+    assert_eq!(results[0].region_blocked, Some(vec![ProviderId::Netease]));
+    assert!(results[1..].iter().all(|r| r.region_blocked.is_none()));
+    // NetEase encrypts what it sends, so count requests: only the first track reaches it.
+    assert_eq!(netease.hits(), 1);
+
+    // Saving the matches writes each file's sidecar and counts as it goes.
+    let items: Vec<BatchSaveTrackInput> = results
+        .iter()
+        .filter(|r| r.status == BatchFetchStatus::Matched)
+        .map(|r| BatchSaveTrackInput {
+            track_id: r.track_id.clone(),
+            file_path: tracks.iter().find(|t| t.id == r.track_id).unwrap().file_path.clone(),
+            raw_lyrics: r.raw_lyrics.clone().unwrap(),
+            mode: Some(SaveMode::Sidecar),
+            line_roles: r.line_roles.clone(),
+        })
+        .collect();
+    let steps = std::sync::Mutex::new(Vec::new());
+    let noop: UnloadForSaveFn = Arc::new(|_| Box::pin(async {}));
+    let saved = service
+        .save_batch(
+            items,
+            &tracks,
+            &[music.to_string_lossy().to_string()],
+            &run.settings,
+            &DraftsStore::new(&run.dir),
+            &LayerRecordStore::new(&run.dir, Arc::new(SystemDpapiAdapter)),
+            &noop,
+            |p| steps.lock().unwrap().push((p.completed, p.succeeded, p.failed)),
+        )
+        .await
+        .unwrap();
+    assert!(saved.iter().all(|s| s.result.ok && s.updated_track.is_some()));
+    assert_eq!(*steps.lock().unwrap(), [(0, 0, 0), (1, 1, 0), (2, 2, 0)]);
+    assert_eq!(fs::read_to_string(music.join("t1.lrc")).unwrap(), "[00:01.00]Song 1 line");
+    assert_eq!(fs::read_to_string(music.join("t4.lrc")).unwrap(), "[00:01.00]Song 2 line");
+    assert!(!music.join("t2.lrc").exists());
+}
+
+#[tokio::test]
+async fn test_batch_drops_a_source_that_keeps_failing() {
+    let mut env = ProviderTestEnv::new();
+    let lrclib = spawn_loopback(200, batch_lrclib_reply);
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &lrclib.base_url);
+    let netease = spawn_loopback(200, |_| (500, "{}".to_string()));
+    set_batch_netease(&mut env, &netease.base_url);
+
+    let run = BatchRun::new("batch-failing");
+    let tracks: Vec<TrackInfo> = (1..=5)
+        .map(|n| batch_track(&run.dir, &format!("t{n}"), &format!("Song {n}")))
+        .collect();
+
+    let results = run.fetch(&BatchService::new(), &tracks, |_| {}).await;
+
+    assert!(results.iter().all(|r| r.status == BatchFetchStatus::Matched));
+    assert!(results.iter().all(|r| r.region_blocked.is_none()));
+    // NetEase encrypts what it sends, so count requests: one each for the first three tracks.
+    assert_eq!(netease.hits(), 3);
+}
+
+#[tokio::test]
+async fn test_batch_offline_and_cancel_are_reported_honestly() {
+    let mut env = ProviderTestEnv::new();
+    let closed = format!("http://127.0.0.1:{}", reserve_closed_port());
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &closed);
+    set_batch_netease(&mut env, &closed);
+
+    let run = BatchRun::new("batch-offline");
+    let tracks: Vec<TrackInfo> = (1..=3)
+        .map(|n| batch_track(&run.dir, &format!("t{n}"), &format!("Song {n}")))
+        .collect();
+    let service = BatchService::new();
+
+    // Offline is an error, not "no lyrics", and no source is called region blocked.
+    let offline = run.fetch(&service, &tracks, |_| {}).await;
+    for r in &offline {
+        assert_eq!(r.status, BatchFetchStatus::Error, "{:?}", r.error_message);
+        assert_eq!(r.error_message.as_deref(), Some("No lyric source could be reached."));
+        assert!(r.region_blocked.is_none());
+    }
+
+    let canceled = run.fetch(&service, &tracks, |_| service.cancel()).await;
+    assert!(canceled.iter().all(|r| r.status == BatchFetchStatus::Canceled));
+    assert_eq!(canceled.len(), 3);
+
+    // The lock was released, so the next run is accepted.
+    assert_eq!(run.fetch(&service, &tracks, |_| {}).await.len(), 3);
 }
 
 #[tokio::test]

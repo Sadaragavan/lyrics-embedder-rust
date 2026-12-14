@@ -48,7 +48,10 @@ export function SettingsSection({
   children: ReactNode;
 }) {
   return (
-    <section className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+    <section
+      id={`settings-card-${id}`}
+      className="scroll-mt-28 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+    >
       <h2>
         <button
           type="button"

@@ -40,6 +40,8 @@ export interface BatchFetchItemResult {
   errorMessage?: string;
   reviewReasons?: string[];
   lineRoles?: LyricLayerRole[][];
+  /** Sources first found to be unreachable while searching this track. */
+  regionBlocked?: ProviderId[];
 }
 
 export interface BatchSaveTrackInput {

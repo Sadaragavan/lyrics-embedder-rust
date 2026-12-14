@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { parseLyrics } from '../../src/shared/lyrics';
 import type {
@@ -14,6 +14,11 @@ import { RemovedLyricsWorkspace } from '../../src/renderer/src/features/removed/
 import { SettingsWorkspace } from '../../src/renderer/src/features/settings/SettingsWorkspace';
 import { setTestElectronApi } from '../../src/renderer/src/services/electronBridge';
 import { batchStore } from '../../src/renderer/src/stores/batchStore';
+import {
+  editorStore,
+  ensureTrackEditorSession,
+  updateTrackLyrics,
+} from '../../src/renderer/src/stores/editorStore';
 import { libraryStore } from '../../src/renderer/src/stores/libraryStore';
 import { setSettingsSnapshot, setYtmPromptOpen, uiStore } from '../../src/renderer/src/stores/uiStore';
 import { createMockElectronApi, makeRendererDefaultSettings } from './mockElectronApi';
@@ -72,6 +77,12 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
       progress: null,
       fetchResults: [],
       saveResults: [],
+    });
+    editorStore.setState({
+      sessionsByTrackId: {},
+      draftsByTrackId: {},
+      savingTrackId: null,
+      workbench: null,
     });
     libraryStore.setState({
       folders: [],
@@ -190,6 +201,101 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
         mode: 'sidecar',
       }),
     ]);
+  });
+
+  it('keeps saved rows listed, will not save them twice, and clears old badges on the next run', async () => {
+    const track = makeTrack('s1', 'flac', false);
+    const batchFetchLyrics = vi.fn(async () => [
+      {
+        trackId: track.id,
+        fileName: track.fileName,
+        status: 'matched' as const,
+        provider: 'lrclib' as const,
+        lyricType: 'synced' as const,
+        rawLyrics: '[00:01.00]Matched line',
+        regionBlocked: ['netease' as const],
+      },
+    ]);
+    const batchSaveLyrics = vi.fn(async (items: BatchSaveTrackInput[]) =>
+      items.map((item) => ({
+        trackId: item.trackId,
+        fileName: track.fileName,
+        filePath: item.filePath,
+        result: {
+          ok: true,
+          filePath: item.filePath,
+          sidecarLrcPath: null,
+          wroteEmbedded: true,
+          wroteSidecar: false,
+          verifiedType: 'synced' as const,
+        },
+        updatedTrack: makeTrack('s1', 'flac', true),
+      })),
+    );
+    setTestElectronApi(createMockElectronApi({ batchFetchLyrics, batchSaveLyrics }));
+    libraryStore.setState((s) => ({ ...s, tracks: [track] }));
+    ensureTrackEditorSession(track);
+    updateTrackLyrics(track, '[00:01.00]Typed by hand');
+
+    const user = userEvent.setup();
+    const view = render(<BatchWorkspace />);
+    await user.click(screen.getByTestId('batch-fetch-btn'));
+
+    // A source the run could not reach is switched off.
+    await waitFor(() => {
+      const netease = uiStore.getState().settings.providers.find((p) => p.id === 'netease');
+      expect(netease?.enabled).toBe(false);
+    });
+
+    await user.click(screen.getByTestId('batch-save-btn'));
+    expect(screen.getByRole('dialog').textContent).toContain('Unsaved edits on 1 of these tracks');
+    await user.click(screen.getByRole('button', { name: 'Overwrite files' }));
+
+    // The track is no longer missing lyrics, yet its outcome stays on screen.
+    await waitFor(() => {
+      expect(screen.getByTestId('batch-row-s1').textContent).toContain('Saved');
+    });
+    expect((screen.getByTestId('batch-save-btn') as HTMLButtonElement).disabled).toBe(true);
+    expect(editorStore.getState().sessionsByTrackId[track.id]).toBeUndefined();
+
+    // Leaving the screen and coming back keeps the results.
+    view.unmount();
+    render(<BatchWorkspace />);
+    expect(screen.getByTestId('batch-row-s1').textContent).toContain('Saved');
+
+    batchFetchLyrics.mockResolvedValueOnce([]);
+    await user.click(screen.getByRole('button', { name: /All Tracks/ }));
+    await user.click(screen.getByTestId('batch-fetch-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('batch-row-s1').textContent).not.toContain('Saved');
+    });
+  });
+
+  it('SettingsWorkspace quick access opens a folded section and scrolls to it', async () => {
+    setTestElectronApi(createMockElectronApi());
+    const scrolled: string[] = [];
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function scrollIntoView() {
+      scrolled.push(this.id);
+    };
+    try {
+      const user = userEvent.setup();
+      render(<SettingsWorkspace />);
+      const header = screen.getByRole('button', { name: /AI translation/ });
+      expect(header.getAttribute('aria-expanded')).toBe('false');
+
+      const jumps = within(screen.getByRole('navigation', { name: 'Quick access' }));
+      await user.click(jumps.getByRole('button', { name: 'AI' }));
+      expect(header.getAttribute('aria-expanded')).toBe('true');
+      expect(document.activeElement).toBe(header);
+
+      // Choosing it again keeps it open and scrolls back to it.
+      await user.click(jumps.getByRole('button', { name: 'AI' }));
+      expect(header.getAttribute('aria-expanded')).toBe('true');
+      expect(scrolled).toEqual(['settings-card-ai', 'settings-card-ai']);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
   });
 
   it('RemovedLyricsWorkspace filters blacklisted records, restores individual entries, and confirms Restore All', async () => {

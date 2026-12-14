@@ -1,4 +1,6 @@
-use anyhow::{anyhow, Result};
+#[cfg(target_os = "windows")]
+use anyhow::anyhow;
+use anyhow::Result;
 
 pub trait DpapiAdapter: Send + Sync {
     fn protect(&self, plain: &[u8]) -> Result<Vec<u8>>;

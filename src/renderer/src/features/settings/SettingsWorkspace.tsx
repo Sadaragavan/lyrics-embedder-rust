@@ -39,7 +39,7 @@ import {
   resolvePriorityOrder,
 } from '../providers/providerInfo';
 import { SettingsSection, Switch } from './controls';
-import { useSettingsSections } from './useSettingsSections';
+import { useSettingsSections, type SectionId } from './useSettingsSections';
 
 interface SecretFieldMeta {
   key: Exclude<SecretKeyName, 'ytMusicCookies'>;
@@ -47,6 +47,14 @@ interface SecretFieldMeta {
   hasKey: 'hasMusixmatchToken' | 'hasBoiduApiKey' | 'hasNeteaseCookie' | 'hasAiApiKey';
   placeholder: string;
 }
+
+const QUICK_LINKS: ReadonlyArray<readonly [SectionId, string]> = [
+  ['general', 'Playback'],
+  ['sources', 'Sources'],
+  ['priority', 'Priority'],
+  ['accounts', 'Accounts'],
+  ['ai', 'AI'],
+];
 
 const SAVE_MODE_LABELS: Record<SaveMode, string> = {
   embedded: 'Embedded tag',
@@ -103,6 +111,16 @@ export function SettingsWorkspace() {
   const [mxmBrowserBusy, setMxmBrowserBusy] = useState(false);
   const [neteaseBusy, setNeteaseBusy] = useState(false);
   const sections = useSettingsSections();
+  const [jumpTo, setJumpTo] = useState<SectionId | null>(null);
+
+  // Scrolls only once the card has opened, so there is room to bring it to the top.
+  useEffect(() => {
+    if (!jumpTo) return;
+    const card = document.getElementById(`settings-card-${jumpTo}`);
+    card?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    card?.querySelector('button')?.focus({ preventScroll: true });
+    setJumpTo(null);
+  }, [jumpTo]);
 
   useEffect(() => {
     setBoiduBaseUrl(settings.boiduBaseUrl || 'https://api.betterlyrics.org');
@@ -265,6 +283,21 @@ export function SettingsWorkspace() {
             </button>
           </div>
         </div>
+        <nav aria-label="Quick access" className="mx-auto mt-2 flex max-w-4xl flex-wrap gap-1.5">
+          {QUICK_LINKS.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                sections.openSection(id);
+                setJumpTo(id);
+              }}
+              className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
       </div>
 
       <div className="mx-auto max-w-4xl space-y-3 p-6">

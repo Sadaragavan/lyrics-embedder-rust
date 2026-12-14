@@ -275,6 +275,17 @@ export async function revertTrackDraft(track: TrackInfo): Promise<void> {
   await getElectronApi().deleteDraft(track.id);
 }
 
+/** Forgets the editor session and draft of a track whose file was just rewritten elsewhere. */
+export function discardTrackEdits(trackId: string): void {
+  editorStore.setState((s) => {
+    const sessionsByTrackId = { ...s.sessionsByTrackId };
+    const draftsByTrackId = { ...s.draftsByTrackId };
+    delete sessionsByTrackId[trackId];
+    delete draftsByTrackId[trackId];
+    return { ...s, sessionsByTrackId, draftsByTrackId };
+  });
+}
+
 export async function saveTrackLyricsSession(
   track: TrackInfo,
   mode?: SaveMode,

@@ -40,6 +40,7 @@ export function useSettingsSections() {
     open,
     allOpen,
     toggle: (id: SectionId): void => save({ ...open, [id]: !open[id] }),
+    openSection: (id: SectionId): void => save({ ...open, [id]: true }),
     toggleAll: (): void =>
       save({
         general: !allOpen,

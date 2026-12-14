@@ -721,6 +721,7 @@ pub async fn batch_save_lyrics(
         (g.folders.clone(), g.tracks.clone())
     };
     let settings = state.effective_settings();
+    let app_c = app.clone();
     let unload_fn = build_unload_handler(app, state.inner().clone());
     let results = state
         .batch_service
@@ -732,6 +733,9 @@ pub async fn batch_save_lyrics(
             &state.drafts_store,
             &state.layer_records,
             &unload_fn,
+            move |progress| {
+                let _ = app_c.emit("batch:progress", progress);
+            },
         )
         .await
         .map_err(|e| format!("{e}"))?;
