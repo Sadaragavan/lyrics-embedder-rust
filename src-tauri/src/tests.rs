@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -3339,6 +3339,131 @@ async fn test_unsure_video_id_is_not_used_by_youtube_lyrics() {
     // It searches by name, as it would for an unlinked track.
     assert!(!ytm.request_lines("/youtubei/v1/search").is_empty());
     assert!(ytm.requests().iter().all(|r| !r.contains("guessedOne1")));
+}
+
+/// A server that takes a while to answer each request and notes how many it held at once.
+struct SlowServer {
+    base_url: String,
+    most_at_once: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn spawn_slow_loopback(reply: fn(&str) -> (u16, String)) -> SlowServer {
+    use std::sync::atomic::AtomicUsize;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let most_at_once = Arc::new(AtomicUsize::new(0));
+    let most = most_at_once.clone();
+    let open = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let (open, most) = (open.clone(), most.clone());
+            std::thread::spawn(move || {
+                let request = read_http_request(&mut socket);
+                most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(150)); // server latency
+                let (status, body) = reply(&request);
+                open.fetch_sub(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+            });
+        }
+    });
+    SlowServer {
+        base_url: format!("http://127.0.0.1:{port}"),
+        most_at_once,
+    }
+}
+
+#[tokio::test]
+async fn test_batch_works_on_several_tracks_at_once_and_keeps_their_order() {
+    let mut env = ProviderTestEnv::new();
+    let lrclib = spawn_slow_loopback(batch_lrclib_reply);
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &lrclib.base_url);
+
+    let mut run = BatchRun::new("batch-parallel");
+    run.settings.providers.retain(|p| p.id == ProviderId::Lrclib);
+    let tracks: Vec<TrackInfo> = (0..10)
+        .map(|n| batch_track(&run.dir, &format!("t{n}"), &format!("Song {}", n % 5 + 1)))
+        .collect();
+    let steps = std::sync::Mutex::new(Vec::new());
+
+    let results = run
+        .fetch(&BatchService::new(), &tracks, |p| {
+            steps.lock().unwrap().push((p.completed, p.succeeded, p.failed));
+        })
+        .await;
+
+    assert_eq!(lrclib.most_at_once.load(Ordering::SeqCst), 4);
+    for (n, result) in results.iter().enumerate() {
+        assert_eq!(result.track_id, format!("t{n}"));
+        let line = format!("[00:01.00]Song {} line", n % 5 + 1);
+        assert_eq!(result.raw_lyrics.as_deref(), Some(line.as_str()));
+    }
+    let steps = steps.into_inner().unwrap();
+    assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0), "{steps:?}");
+    assert_eq!(steps.last(), Some(&(10, 10, 0)));
+}
+
+#[tokio::test]
+async fn test_search_on_screen_asks_every_source_at_once() {
+    let mut env = ProviderTestEnv::new();
+    let server = spawn_slow_loopback(|_| (404, "{}".to_string()));
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &server.base_url);
+    env.set("LRC_EMBEDDER_TEST_LIMUSIC_URL", &server.base_url);
+    set_batch_netease(&mut env, &server.base_url);
+
+    let dir = make_temp_dir("search-parallel");
+    let mut settings = SettingsStore::new(&dir).load();
+    let wanted = [ProviderId::Lrclib, ProviderId::Limusic, ProviderId::Netease];
+    settings.providers.retain(|p| wanted.contains(&p.id));
+    for p in &mut settings.providers {
+        p.enabled = true;
+    }
+    let order: Vec<ProviderId> = settings.providers.iter().map(|p| p.id).collect();
+    let mut query = offline_query("Skyline", "Owls", Some(200.0));
+    query.youtube_video_id = Some("videoId0001".to_string());
+
+    let response = search_track_with_priority(
+        OrchestratorConfig {
+            track_id: "t".to_string(),
+            file_path: None,
+            query,
+            settings,
+            secrets: ResolvedSecrets::default(),
+            bypass_cache: true,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            hold_synced_for_word: false,
+            blocked_fingerprints: HashSet::new(),
+            only_providers: None,
+        },
+        &LyricsSearchCache::new(&dir),
+        &ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env())),
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(server.most_at_once.load(Ordering::SeqCst), 3);
+    // Results still come back in the order the sources are set in.
+    let answered: Vec<ProviderId> = response.results.iter().map(|r| r.provider).collect();
+    assert_eq!(answered, order);
+}
+
+#[test]
+fn test_search_cache_holds_writes_until_flushed() {
+    let dir = make_temp_dir("cache-writes");
+    let cache = LyricsSearchCache::new(&dir);
+    let stored = |key: &str| LyricsSearchCache::new(&dir).get(key).is_some();
+
+    cache.set("first".into(), ProviderId::Lrclib, Vec::new(), false);
+    cache.set("second".into(), ProviderId::Lrclib, Vec::new(), false);
+    assert!(cache.get("second").is_some());
+    assert!(stored("first") && !stored("second"));
+
+    cache.flush();
+    assert!(stored("second"));
 }
 
 #[tokio::test]

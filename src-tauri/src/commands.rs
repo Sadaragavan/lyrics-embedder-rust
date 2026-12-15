@@ -608,6 +608,7 @@ pub async fn search_lyrics(
         },
     )
     .await;
+    state.search_cache.flush();
 
     summary.request_id = req.request_id;
     let mut active = state.active_searches.lock().await;
@@ -663,6 +664,7 @@ pub async fn retry_provider_search(
         true,
     )
     .await;
+    state.search_cache.flush();
     let _ = req.track_id;
     let _ = req.request_id;
     Ok(merge_retry_result(

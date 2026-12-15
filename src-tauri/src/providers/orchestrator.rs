@@ -15,6 +15,7 @@ use crate::types::{
 };
 
 use super::adapters;
+use super::concurrent::{join_in_order, Task};
 use super::http_client::ProviderHttpClient;
 use super::search_cache::{build_search_cache_key, LyricsSearchCache};
 
@@ -361,46 +362,69 @@ where
     }
 
     let variants = query_variants(&cfg.query);
-    for result in results.iter_mut() {
-        if !(result.ok && result.candidates.is_empty() && result.skipped_reason.is_none()) {
+    // Sources are independent; each still works through its own rewrites one by one.
+    let retries: Vec<Task<'_, ()>> = results
+        .iter_mut()
+        .filter(|r| r.ok && r.candidates.is_empty() && r.skipped_reason.is_none())
+        .map(|result| -> Task<'_, ()> {
+            Box::pin(retry_with_variants(
+                cfg,
+                &variants,
+                result,
+                cache,
+                http,
+                on_provider_result,
+            ))
+        })
+        .collect();
+    join_in_order(retries).await;
+    !cfg.cancel_flag.load(Ordering::SeqCst)
+}
+
+async fn retry_with_variants<F>(
+    cfg: &OrchestratorConfig,
+    variants: &[ProviderSearchQuery],
+    result: &mut ProviderSearchResult,
+    cache: &LyricsSearchCache,
+    http: &ProviderHttpClient,
+    on_provider_result: &F,
+) where
+    F: Fn(ProviderSearchResult) + Send + Sync,
+{
+    let id = result.provider;
+    let mut sent = vec![request_identity(id, &cfg.query)];
+    for variant in variants {
+        if cfg.cancel_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        let identity = request_identity(id, variant);
+        if sent.contains(&identity) {
             continue;
         }
-        let id = result.provider;
-        let mut sent = vec![request_identity(id, &cfg.query)];
-        for variant in &variants {
-            if cfg.cancel_flag.load(Ordering::SeqCst) {
-                return false;
-            }
-            let identity = request_identity(id, variant);
-            if sent.contains(&identity) {
-                continue;
-            }
-            sent.push(identity);
+        sent.push(identity);
 
-            let mut next = run_provider(
-                id,
-                variant,
-                &cfg.settings,
-                &cfg.secrets,
-                http,
-                cache,
-                cfg.bypass_cache,
-                cfg.only_providers.is_none(),
-            )
-            .await;
-            // A failure or skip ends this provider's loop and keeps its first answer.
-            if !next.ok || next.skipped_reason.is_some() {
-                break;
-            }
-            retain_unblocked(&mut next, &cfg.blocked_fingerprints);
-            if !next.candidates.is_empty() {
-                on_provider_result(next.clone());
-                *result = next;
-                break;
-            }
+        let mut next = run_provider(
+            id,
+            variant,
+            &cfg.settings,
+            &cfg.secrets,
+            http,
+            cache,
+            cfg.bypass_cache,
+            cfg.only_providers.is_none(),
+        )
+        .await;
+        // A failure or skip ends this provider's loop and keeps its first answer.
+        if !next.ok || next.skipped_reason.is_some() {
+            return;
+        }
+        retain_unblocked(&mut next, &cfg.blocked_fingerprints);
+        if !next.candidates.is_empty() {
+            on_provider_result(next.clone());
+            *result = next;
+            return;
         }
     }
-    !cfg.cancel_flag.load(Ordering::SeqCst)
 }
 
 /// Re-ranks a single-provider retry together with the candidates already on screen, applying the
@@ -429,6 +453,32 @@ struct PassOutcome {
     canceled: bool,
 }
 
+async fn run_and_report<F>(
+    id: ProviderId,
+    cfg: &OrchestratorConfig,
+    cache: &LyricsSearchCache,
+    http: &ProviderHttpClient,
+    on_provider_result: &F,
+) -> ProviderSearchResult
+where
+    F: Fn(ProviderSearchResult) + Send + Sync,
+{
+    let mut res = run_provider(
+        id,
+        &cfg.query,
+        &cfg.settings,
+        &cfg.secrets,
+        http,
+        cache,
+        cfg.bypass_cache,
+        cfg.only_providers.is_none(),
+    )
+    .await;
+    retain_unblocked(&mut res, &cfg.blocked_fingerprints);
+    on_provider_result(res.clone());
+    res
+}
+
 async fn run_provider_pass<F>(
     cfg: &OrchestratorConfig,
     ordered_providers: &[ProviderId],
@@ -439,9 +489,24 @@ async fn run_provider_pass<F>(
 where
     F: Fn(ProviderSearchResult) + Send + Sync,
 {
-    let neutral_skips = cfg.only_providers.is_none();
     let mut results = Vec::new();
 
+    // A search on screen wants every source, so nothing is gained by asking in turn.
+    if !cfg.hold_synced_for_word && !cfg.cancel_flag.load(Ordering::SeqCst) {
+        let searches = ordered_providers
+            .iter()
+            .map(|&id| -> Task<'_, ProviderSearchResult> {
+                Box::pin(run_and_report(id, cfg, cache, http, on_provider_result))
+            })
+            .collect();
+        results = join_in_order(searches).await;
+        return PassOutcome {
+            results,
+            canceled: cfg.cancel_flag.load(Ordering::SeqCst),
+        };
+    }
+
+    // Batch asks in priority order so that it can stop as soon as it has enough.
     for (idx, &pid) in ordered_providers.iter().enumerate() {
         if cfg.cancel_flag.load(Ordering::SeqCst) {
             return PassOutcome {
@@ -450,21 +515,7 @@ where
             };
         }
 
-        let mut res = run_provider(
-            pid,
-            &cfg.query,
-            &cfg.settings,
-            &cfg.secrets,
-            http,
-            cache,
-            cfg.bypass_cache,
-            neutral_skips,
-        )
-        .await;
-
-        retain_unblocked(&mut res, &cfg.blocked_fingerprints);
-
-        on_provider_result(res.clone());
+        let res = run_and_report(pid, cfg, cache, http, on_provider_result).await;
         let found_word = res
             .candidates
             .iter()
@@ -476,19 +527,17 @@ where
 
         results.push(res);
 
-        // In batch mode: stop immediately if we have a word match; if only line-synced, keep querying only if a pending provider supports word timings!
-        if cfg.hold_synced_for_word {
-            if found_word {
-                break;
-            }
-            if found_synced {
-                let any_word_pending = ordered_providers[idx + 1..]
-                    .iter()
-                    .any(|p| p.supports_word());
-                if !any_word_pending {
-                    break;
-                }
-            }
+        // Stop at a word match. With only a line-synced one, keep asking only while a
+        // source that can give word timings is still to come.
+        if found_word {
+            break;
+        }
+        if found_synced
+            && !ordered_providers[idx + 1..]
+                .iter()
+                .any(|p| p.supports_word())
+        {
+            break;
         }
     }
 
