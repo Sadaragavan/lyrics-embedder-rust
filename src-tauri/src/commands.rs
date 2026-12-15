@@ -26,6 +26,7 @@ use crate::providers::orchestrator::{
     merge_retry_result, run_single_provider, search_track_with_priority, OrchestratorConfig,
 };
 use crate::services::ai_service::run_ai_transform;
+use crate::services::batch_service::link_sure_videos;
 use crate::state::AppState;
 use crate::types::{
     AddFolderDialogResult, AiTransformRequest, AiTransformResult, AppSettings,
@@ -686,7 +687,7 @@ pub async fn batch_fetch_lyrics(
     let secrets = state.secrets_store.get_resolved();
     let app_c = app.clone();
 
-    state
+    let results = state
         .batch_service
         .fetch_batch(
             &track_ids,
@@ -701,7 +702,19 @@ pub async fn batch_fetch_lyrics(
             },
         )
         .await
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| format!("{e}"))?;
+
+    // Read the library again: it may have changed while the batch ran.
+    let (folders, mut current) = {
+        let g = state.library.read().map_err(|_| "Lock error".to_string())?;
+        (g.folders.clone(), g.tracks.clone())
+    };
+    if link_sure_videos(&mut current, &results) {
+        if let Err(e) = state.update_library(folders, current) {
+            crate::logging::warn("batch", &format!("Could not save video links: {e}"));
+        }
+    }
+    Ok(results)
 }
 
 #[tauri::command]

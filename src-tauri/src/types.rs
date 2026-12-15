@@ -274,6 +274,16 @@ pub struct ProviderSearchQuery {
     pub youtube_match_confidence: Option<String>,
 }
 
+impl ProviderSearchQuery {
+    /// The linked video, unless it is only a guess. A guess goes to Limusic alone, which
+    /// has nothing else to look up by and flags the result for review.
+    pub fn trusted_video_id(&self) -> Option<&str> {
+        self.youtube_video_id
+            .as_deref()
+            .filter(|_| self.youtube_match_confidence.as_deref() != Some("unsure"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAttribution {
@@ -637,6 +647,19 @@ pub struct BatchFetchItemResult {
     /// Sources first found to be unreachable from this network while searching this track.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region_blocked: Option<Vec<ProviderId>>,
+    /// The YouTube Music video this run chose for a track that had none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_match: Option<BatchVideoMatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchVideoMatch {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    /// Sure picks are saved to the track; unsure ones are used for this run only.
+    pub sure: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

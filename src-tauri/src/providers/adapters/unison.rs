@@ -12,8 +12,7 @@ const UNISON_FALLBACK_URL: &str = "https://unison.boidu.dev/lyrics";
 
 fn build_unison_request_url(base_url: &str, query: &ProviderSearchQuery) -> Option<String> {
     if let Some(vid) = query
-        .youtube_video_id
-        .as_deref()
+        .trusted_video_id()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
@@ -201,7 +200,7 @@ pub async fn search_with_endpoints(
                 url: None,
             }),
             source_url: None,
-            video_id: query.youtube_video_id.clone(),
+            video_id: query.trusted_video_id().map(str::to_string),
             credit_notes: None,
             explicit_lyric_type: None,
             override_check_reasons: Vec::new(),

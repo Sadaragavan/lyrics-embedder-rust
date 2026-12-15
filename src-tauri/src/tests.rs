@@ -29,7 +29,7 @@ use crate::logging::{sanitize_log_message, write_log_line_to_paths};
 use crate::lyrics::{
     build_evaluated_candidate, check_timestamp_sanity, compute_lyric_fingerprint,
     deduplicate_and_sort_candidates, detect_part_number_mismatch, extract_part_numbers,
-    parse_lyrics, serialize_lyrics, EvaluatedCandidateDraft,
+    parse_lyrics, pick_video, serialize_lyrics, EvaluatedCandidateDraft, VideoHit, VideoTarget,
 };
 use crate::persistence::dpapi::{DpapiAdapter, SystemDpapiAdapter};
 use crate::persistence::settings_store::validate_boidu_base_url;
@@ -58,7 +58,7 @@ use crate::providers::qrc_crypto::{
     encrypt_netease_eapi_params,
 };
 use crate::providers::search_cache::{build_search_cache_key, LyricsSearchCache};
-use crate::services::batch_service::BatchService;
+use crate::services::batch_service::{link_sure_videos, BatchService};
 use crate::services::network_blocker::NetworkBlockerService;
 use crate::state::AppState;
 use crate::types::{
@@ -704,6 +704,7 @@ fn test_crypto_and_ytm_cookie_extraction() {
 
 #[tokio::test]
 async fn test_limusic_and_lrclib_offline_adapters() {
+    let mut env = ProviderTestEnv::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -725,8 +726,8 @@ async fn test_limusic_and_lrclib_offline_adapters() {
         }
     });
 
-    std::env::set_var("LRC_EMBEDDER_TEST_LIMUSIC_URL", format!("http://127.0.0.1:{port}"));
-    std::env::set_var("LRC_EMBEDDER_TEST_LRCLIB_URL", format!("http://127.0.0.1:{port}"));
+    env.set("LRC_EMBEDDER_TEST_LIMUSIC_URL", &format!("http://127.0.0.1:{port}"));
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &format!("http://127.0.0.1:{port}"));
     let _ = Path::new(".");
 
     let blocker = Arc::new(NetworkBlockerService::from_env());
@@ -3084,6 +3085,260 @@ async fn test_batch_drops_a_source_that_keeps_failing() {
     assert!(results.iter().all(|r| r.region_blocked.is_none()));
     // NetEase encrypts what it sends, so count requests: one each for the first three tracks.
     assert_eq!(netease.hits(), 3);
+}
+
+fn video_hit(id: &str, title: &str, artist: &str, album: &str, length: f64) -> VideoHit {
+    VideoHit {
+        video_id: id.to_string(),
+        title: title.to_string(),
+        artist: artist.to_string(),
+        album: album.to_string(),
+        duration_sec: Some(length),
+    }
+}
+
+fn pick_for(title: &str, artist: &str, length: f64, hits: &[VideoHit]) -> Option<(String, bool)> {
+    let target = VideoTarget {
+        title,
+        artist,
+        album: "",
+        duration_sec: Some(length),
+    };
+    pick_video(target, hits, 5.0).map(|p| (p.hit.video_id, p.sure))
+}
+
+#[test]
+fn test_video_match_takes_the_same_recording() {
+    let hits = [
+        video_hit("live", "Skyline (Live)", "The Owls", "", 200.0),
+        video_hit("remix", "Skyline (Night Remix)", "The Owls", "", 200.0),
+        video_hit("cover", "Skyline", "Some Tribute Band", "", 200.0),
+        video_hit("long", "Skyline", "The Owls", "", 260.0),
+        video_hit("near", "Skyline", "The Owls", "", 202.0),
+        video_hit("same", "Skyline", "The Owls", "", 200.0),
+    ];
+    // The closest length wins, even from lower down the list.
+    assert_eq!(pick_for("Skyline", "Owls", 200.0, &hits), Some(("same".into(), true)));
+    // Asking for the live take gets the live take.
+    assert_eq!(
+        pick_for("Skyline - Live at the Hall", "The Owls", 200.0, &hits),
+        Some(("live".into(), true))
+    );
+    // Nothing but other recordings means no link at all.
+    assert_eq!(pick_for("Skyline", "The Owls", 200.0, &hits[..4]), None);
+    assert_eq!(pick_for("Harbour", "The Owls", 200.0, &hits), None);
+}
+
+#[test]
+fn test_video_match_reads_past_release_wording_and_credits() {
+    let one = |title: &str, artist: &str| [video_hit("v", title, artist, "", 200.0)];
+    let sure = Some(("v".to_string(), true));
+    assert_eq!(
+        pick_for("Kesariya (From \"Brahmastra\")", "Arijit Singh", 200.0, &one("Kesariya", "Arijit Singh")),
+        sure
+    );
+    assert_eq!(
+        pick_for("Skyline - Remastered 2011", "Owls", 200.0, &one("Skyline", "Owls")),
+        sure
+    );
+    assert_eq!(
+        pick_for("Skyline (feat. Ada)", "Owls; Ada", 200.0, &one("Skyline", "Owls & Ada")),
+        sure
+    );
+    assert_eq!(pick_for("Don't Stop", "Owls", 200.0, &one("Dont Stop", "Owls")), sure);
+}
+
+#[test]
+fn test_video_match_holds_back_when_unsure_or_different() {
+    let one = |title: &str, length: f64| [video_hit("v", title, "Owls", "", length)];
+    let unsure = Some(("v".to_string(), false));
+    // Within the allowed difference, but too far to trust unasked.
+    assert_eq!(pick_for("Skyline", "Owls", 200.0, &one("Skyline", 204.0)), unsure);
+    // Nobody is named on the file.
+    assert_eq!(pick_for("Skyline", "", 200.0, &one("Skyline", 200.0)), unsure);
+    // The album shows a live recording the title does not mention.
+    let target = VideoTarget {
+        title: "Skyline",
+        artist: "Owls",
+        album: "Nights",
+        duration_sec: Some(200.0),
+    };
+    let live = [video_hit("v", "Skyline", "Owls", "Live in Pune", 200.0)];
+    assert!(pick_video(target, &live, 5.0).is_some_and(|p| !p.sure));
+
+    for (wanted, found) in [
+        ("Skyline", "Skyline (Female Version)"),
+        ("Skyline Part 1", "Skyline Part 2"),
+        ("Interlude", "Interlude 2"),
+        // Vowel signs tell these two Hindi words apart.
+        ("दिल", "दल"),
+    ] {
+        assert_eq!(pick_for(wanted, "Owls", 200.0, &one(found, 200.0)), None, "{wanted} / {found}");
+    }
+}
+
+fn ytm_song_row(id: &str, title: &str, length: &str) -> serde_json::Value {
+    let text = |runs: serde_json::Value| {
+        serde_json::json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": runs } } })
+    };
+    serde_json::json!({ "musicResponsiveListItemRenderer": {
+        "playlistItemData": { "videoId": id },
+        "flexColumns": [
+            text(serde_json::json!([{ "text": title }])),
+            text(serde_json::json!([
+                { "text": "Batch Artist" }, { "text": " • " },
+                { "text": "Batch Album" }, { "text": " • " }, { "text": length }
+            ])),
+        ],
+    }})
+}
+
+/// Answers a song search by the title asked for.
+fn batch_ytm_reply(request: &str) -> (u16, String) {
+    let rows = if request.contains("Exact") {
+        vec![
+            ytm_song_row("exactLive01", "Exact (Live)", "3:00"),
+            ytm_song_row("exactSong01", "Exact", "3:00"),
+        ]
+    } else if request.contains("Doubt") {
+        vec![ytm_song_row("doubtSong01", "Doubt", "3:04")]
+    } else if request.contains("Retry") && !request.contains("From") {
+        vec![ytm_song_row("retrySong01", "Retry", "3:01")]
+    } else {
+        Vec::new()
+    };
+    (200, serde_json::json!({ "contents": rows }).to_string())
+}
+
+fn batch_limusic_reply(_: &str) -> (u16, String) {
+    let lines = r#"{"lines":[{"time_ms":1000,"text":"From Limusic"}]}"#;
+    (200, lines.to_string())
+}
+
+fn use_limusic_and_lrclib(run: &mut BatchRun) {
+    run.settings = SettingsStore::new(&run.dir).load();
+    run.settings
+        .providers
+        .retain(|p| matches!(p.id, ProviderId::Limusic | ProviderId::Lrclib));
+    for p in &mut run.settings.providers {
+        p.enabled = true;
+    }
+}
+
+#[tokio::test]
+async fn test_batch_finds_video_ids_so_limusic_can_answer() {
+    let mut env = ProviderTestEnv::new();
+    let lrclib = spawn_loopback(200, batch_lrclib_reply);
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &lrclib.base_url);
+    let ytm = spawn_loopback(50, batch_ytm_reply);
+    env.set("LRC_EMBEDDER_TEST_YTMUSIC_URL", &ytm.base_url);
+    let limusic_server = spawn_loopback(50, batch_limusic_reply);
+    env.set("LRC_EMBEDDER_TEST_LIMUSIC_URL", &limusic_server.base_url);
+
+    let mut run = BatchRun::new("batch-video");
+    use_limusic_and_lrclib(&mut run);
+    let mut tracks: Vec<TrackInfo> = [
+        ("exact", "Exact"),
+        ("doubt", "Doubt"),
+        ("none", "Nothing"),
+        ("retry", "Retry (From \"A Film\")"),
+        ("linked", "Linked"),
+    ]
+    .iter()
+    .map(|(id, title)| batch_track(&run.dir, id, title))
+    .collect();
+    tracks[4].youtube_video_id = Some("chosenByMe1".to_string());
+    tracks[4].youtube_match_confidence = Some("sure".to_string());
+
+    let results = run.fetch(&BatchService::new(), &tracks, |_| {}).await;
+
+    let picks: Vec<Option<(&str, bool)>> = results
+        .iter()
+        .map(|r| r.youtube_match.as_ref().map(|m| (m.video_id.as_str(), m.sure)))
+        .collect();
+    assert_eq!(
+        picks,
+        [
+            Some(("exactSong01", true)),
+            Some(("doubtSong01", false)),
+            None,
+            Some(("retrySong01", true)),
+            None,
+        ]
+    );
+    let statuses: Vec<BatchFetchStatus> = results.iter().map(|r| r.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            BatchFetchStatus::Matched,
+            BatchFetchStatus::NeedsReview,
+            BatchFetchStatus::NoMatch,
+            BatchFetchStatus::Matched,
+            BatchFetchStatus::Matched,
+        ]
+    );
+    assert_eq!(results[0].provider, Some(ProviderId::Limusic));
+    assert!(results[1]
+        .review_reasons
+        .as_ref()
+        .is_some_and(|r| r.iter().any(|x| x.contains("Unsure YouTube Music video ID"))));
+    // One search each, a second plainer one for the film song, none for the linked track.
+    assert_eq!(ytm.hits(), 5);
+    for id in ["exactSong01", "doubtSong01", "retrySong01", "chosenByMe1"] {
+        assert_eq!(limusic_server.request_lines(id).len(), 1, "{id}");
+    }
+
+    // Only sure picks are written to tracks, and a link chosen meanwhile is kept.
+    let mut library = tracks.clone();
+    library[3].youtube_video_id = Some("pickedLater".to_string());
+    assert!(link_sure_videos(&mut library, &results));
+    let linked: Vec<Option<&str>> = library.iter().map(|t| t.youtube_video_id.as_deref()).collect();
+    assert_eq!(
+        linked,
+        [Some("exactSong01"), None, None, Some("pickedLater"), Some("chosenByMe1")]
+    );
+    assert_eq!(library[0].youtube_match_confirmed.as_deref(), Some("auto"));
+    assert!(!link_sure_videos(&mut library, &results));
+}
+
+#[tokio::test]
+async fn test_batch_stops_searching_for_videos_when_search_keeps_failing() {
+    let mut env = ProviderTestEnv::new();
+    let lrclib = spawn_loopback(200, batch_lrclib_reply);
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &lrclib.base_url);
+    let ytm = spawn_loopback(50, |_| (500, "{}".to_string()));
+    env.set("LRC_EMBEDDER_TEST_YTMUSIC_URL", &ytm.base_url);
+
+    let mut run = BatchRun::new("batch-video-down");
+    use_limusic_and_lrclib(&mut run);
+    let tracks: Vec<TrackInfo> = (1..=5)
+        .map(|n| batch_track(&run.dir, &format!("t{n}"), &format!("Song {n}")))
+        .collect();
+
+    let results = run.fetch(&BatchService::new(), &tracks, |_| {}).await;
+
+    assert!(results.iter().all(|r| r.status == BatchFetchStatus::Matched));
+    assert!(results.iter().all(|r| r.youtube_match.is_none()));
+    assert_eq!(ytm.hits(), 3);
+}
+
+#[tokio::test]
+async fn test_unsure_video_id_is_not_used_by_youtube_lyrics() {
+    let mut env = ProviderTestEnv::new();
+    let ytm = spawn_loopback(10, |_| (200, r#"{"contents":[]}"#.to_string()));
+    env.set("LRC_EMBEDDER_TEST_YTMUSIC_URL", &ytm.base_url);
+    let mut query = offline_query("Skyline", "Owls", None);
+    query.youtube_video_id = Some("guessedOne1".to_string());
+    query.youtube_match_confidence = Some("unsure".to_string());
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+
+    ytmusic_innertube::search_lyrics(&query, 5.0, &ResolvedSecrets::default(), &http)
+        .await
+        .unwrap();
+
+    // It searches by name, as it would for an unlinked track.
+    assert!(!ytm.request_lines("/youtubei/v1/search").is_empty());
+    assert!(ytm.requests().iter().all(|r| !r.contains("guessedOne1")));
 }
 
 #[tokio::test]

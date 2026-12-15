@@ -8,7 +8,7 @@ import { draftAutosaver } from '../services/draftAutosaver';
 import { getElectronApi } from '../services/electronBridge';
 import { createStore } from './createStore';
 import { discardTrackEdits } from './editorStore';
-import { upsertLibraryTrack } from './libraryStore';
+import { libraryStore, upsertLibraryTrack } from './libraryStore';
 import { switchOffUnreachable } from './searchStore';
 import { addToast } from './uiStore';
 
@@ -56,6 +56,20 @@ function startingProgress(total: number): BatchProgressUpdate {
   };
 }
 
+/** Mirrors the links the backend saved, so other screens show them straight away. */
+function linkSureVideos(results: readonly BatchFetchItemResult[]): void {
+  for (const { trackId, youtubeMatch } of results) {
+    const track = libraryStore.getState().tracks.find((t) => t.id === trackId);
+    if (!youtubeMatch?.sure || !track || track.youtubeVideoId) continue;
+    upsertLibraryTrack({
+      ...track,
+      youtubeVideoId: youtubeMatch.videoId,
+      youtubeMatchConfidence: 'sure',
+      youtubeMatchConfirmed: 'auto',
+    });
+  }
+}
+
 export async function runBatchFetch(trackIds: readonly string[]): Promise<BatchFetchItemResult[]> {
   ensureBatchProgressSub();
   batchStore.setState((s) => ({
@@ -70,6 +84,7 @@ export async function runBatchFetch(trackIds: readonly string[]): Promise<BatchF
   try {
     const results = await getElectronApi().batchFetchLyrics([...trackIds]);
     batchStore.setState((s) => ({ ...s, running: false, fetchResults: results }));
+    linkSureVideos(results);
     const okCount = results.filter((r) => r.status === 'matched').length;
     addToast('info', 'Batch fetch finished', `Matched ${okCount} of ${results.length} tracks.`);
     await switchOffUnreachable(results.flatMap((r) => r.regionBlocked ?? []));

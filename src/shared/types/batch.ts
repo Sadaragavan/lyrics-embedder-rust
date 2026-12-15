@@ -42,6 +42,16 @@ export interface BatchFetchItemResult {
   lineRoles?: LyricLayerRole[][];
   /** Sources first found to be unreachable while searching this track. */
   regionBlocked?: ProviderId[];
+  /** The YouTube Music video this run chose for a track that had none. */
+  youtubeMatch?: BatchVideoMatch;
+}
+
+export interface BatchVideoMatch {
+  videoId: string;
+  title: string;
+  artist: string;
+  /** Sure picks are saved to the track; unsure ones are used for this run only. */
+  sure: boolean;
 }
 
 export interface BatchSaveTrackInput {

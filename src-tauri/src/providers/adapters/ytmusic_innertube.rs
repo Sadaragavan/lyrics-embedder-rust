@@ -3,11 +3,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 
-use crate::lyrics::{build_evaluated_candidate, format_lrc_timestamp, EvaluatedCandidateDraft};
+use crate::lyrics::{
+    build_evaluated_candidate, format_lrc_timestamp, EvaluatedCandidateDraft, VideoHit,
+};
 use crate::persistence::ResolvedSecrets;
 use crate::providers::http_client::ProviderHttpClient;
 use crate::types::{
-    LyricType, ProviderAttribution, ProviderId, ProviderSearchCandidate, ProviderSearchQuery,
+    LyricType, ProviderAttribution, ProviderErrorCode, ProviderId, ProviderSearchCandidate,
+    ProviderSearchQuery,
 };
 
 use super::{map_http_err, ProviderResult};
@@ -92,7 +95,40 @@ fn parse_duration_text(text: &str) -> Option<f64> {
     }
 }
 
-fn collect_music_items(val: &Value, out: &mut Vec<(String, String, String, Option<f64>)>) {
+struct MusicItem {
+    video_id: String,
+    title: String,
+    /// The first credited artist.
+    artist: String,
+    /// The whole artist credit.
+    credits: String,
+    album: String,
+    duration_sec: Option<f64>,
+}
+
+/// Splits a "Artists • Album • 3:45" subtitle into the full artist credit and the album.
+fn credits_and_album(runs: &[Value]) -> (String, String) {
+    let joined: String = runs.iter().filter_map(|r| r["text"].as_str()).collect();
+    let mut groups = joined
+        .split('•')
+        .map(str::trim)
+        .filter(|g| !g.is_empty() && *g != "Song" && *g != "Video");
+    let is_detail = |g: &str| {
+        parse_duration_text(g).is_some() || g.ends_with(" plays") || g.ends_with(" views")
+    };
+    let mut next = || {
+        groups
+            .next()
+            .filter(|g| !is_detail(g))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let credits = next();
+    let album = next();
+    (credits, album)
+}
+
+fn collect_music_items(val: &Value, out: &mut Vec<MusicItem>) {
     match val {
         Value::Object(map) => {
             if let Some(vid) = map
@@ -118,6 +154,9 @@ fn collect_music_items(val: &Value, out: &mut Vec<(String, String, String, Optio
                     .and_then(|c| c["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"].as_array());
                 let mut artist = String::new();
                 let mut dur = None;
+                let (credits, album) = subtitle_runs
+                    .map(|runs| credits_and_album(runs))
+                    .unwrap_or_default();
                 if let Some(runs) = subtitle_runs {
                     for r in runs {
                         let txt = r["text"].as_str().unwrap_or("").trim();
@@ -133,10 +172,15 @@ fn collect_music_items(val: &Value, out: &mut Vec<(String, String, String, Optio
                         }
                     }
                 }
-                if !runs_title.is_empty()
-                    && !out.iter().any(|(existing_vid, _, _, _)| existing_vid == vid)
-                {
-                    out.push((vid.to_string(), runs_title, artist, dur));
+                if !runs_title.is_empty() && !out.iter().any(|item| item.video_id == vid) {
+                    out.push(MusicItem {
+                        video_id: vid.to_string(),
+                        title: runs_title,
+                        artist,
+                        credits,
+                        album,
+                        duration_sec: dur,
+                    });
                 }
             }
             for v in map.values() {
@@ -181,6 +225,49 @@ fn innertube_headers<'a>(
     innertube_headers_with_ua(secrets, auth_buf, YTM_BROWSER_UA)
 }
 
+/// Runs a YouTube Music search restricted to songs.
+async fn find_songs(
+    q_str: &str,
+    secrets: &ResolvedSecrets,
+    http: &ProviderHttpClient,
+) -> Result<Vec<MusicItem>, (ProviderErrorCode, String)> {
+    let mut auth_buf = String::new();
+    let headers = innertube_headers(secrets, &mut auth_buf);
+    let body = json!({
+        "context": web_remix_context(),
+        "query": q_str,
+        "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="
+    });
+    let val = http
+        .post_json_checked(&ytm_search_url(), &body, &headers, 8_000)
+        .await
+        .map_err(map_http_err)?;
+
+    let mut items = Vec::new();
+    collect_music_items(&val, &mut items);
+    Ok(items)
+}
+
+/// Song search results with full credits and albums, for picking a track's video.
+pub async fn search_song_hits(
+    q_str: &str,
+    secrets: &ResolvedSecrets,
+    http: &ProviderHttpClient,
+) -> Result<Vec<VideoHit>, (ProviderErrorCode, String)> {
+    let items = find_songs(q_str, secrets, http).await?;
+    Ok(items
+        .into_iter()
+        .take(10)
+        .map(|item| VideoHit {
+            video_id: item.video_id,
+            title: item.title,
+            artist: item.credits,
+            album: item.album,
+            duration_sec: item.duration_sec,
+        })
+        .collect())
+}
+
 pub async fn search_videos(
     query: &ProviderSearchQuery,
     duration_tolerance_sec: f64,
@@ -198,23 +285,12 @@ pub async fn search_videos(
         return Ok((Vec::new(), false));
     }
 
-    let mut auth_buf = String::new();
-    let headers = innertube_headers(secrets, &mut auth_buf);
-    let body = json!({
-        "context": web_remix_context(),
-        "query": q_str,
-        "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="
-    });
-    let val = http
-        .post_json_checked(&ytm_search_url(), &body, &headers, 8_000)
-        .await
-        .map_err(map_http_err)?;
-
-    let mut raw_items = Vec::new();
-    collect_music_items(&val, &mut raw_items);
+    let items = find_songs(&q_str, secrets, http).await?;
 
     let mut out = Vec::new();
-    for (vid, title, artist, dur) in raw_items.into_iter().take(6) {
+    for item in items.into_iter().take(6) {
+        let (vid, title, artist, dur) =
+            (item.video_id, item.title, item.artist, item.duration_sec);
         out.push(build_evaluated_candidate(
             EvaluatedCandidateDraft {
                 id: format!("ytmusic-search:{vid}"),
@@ -383,11 +459,7 @@ pub async fn search_lyrics(
     http: &ProviderHttpClient,
 ) -> ProviderResult {
     let mut video_candidates: Vec<(String, String, String, Option<f64>)> = Vec::new();
-    if let Some(vid) = query
-        .youtube_video_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(vid) = query.trusted_video_id().filter(|s| !s.is_empty()) {
         video_candidates.push((
             vid.to_string(),
             query.title.clone(),

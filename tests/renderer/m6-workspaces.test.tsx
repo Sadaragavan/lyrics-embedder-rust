@@ -271,6 +271,36 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
     });
   });
 
+  it('links the videos batch is sure of and flags the ones it is not', async () => {
+    const sure = makeTrack('v1', 'flac', false);
+    const doubt = makeTrack('v2', 'flac', false);
+    const found = (track: TrackInfo, videoId: string, isSure: boolean) => ({
+      trackId: track.id,
+      fileName: track.fileName,
+      status: 'no_match' as const,
+      youtubeMatch: { videoId, title: `Title ${track.id}`, artist: 'Artist', sure: isSure },
+    });
+    const batchFetchLyrics = vi.fn(async () => [
+      found(sure, 'sureVideo01', true),
+      found(doubt, 'maybeVideo1', false),
+    ]);
+    setTestElectronApi(createMockElectronApi({ batchFetchLyrics }));
+    libraryStore.setState((s) => ({ ...s, tracks: [sure, doubt] }));
+
+    const user = userEvent.setup();
+    render(<BatchWorkspace />);
+    await user.click(screen.getByTestId('batch-fetch-btn'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('batch-row-v1').textContent).toContain('Video linked: Title v1');
+    });
+    expect(screen.getByTestId('batch-row-v2').textContent).toContain('Unsure video: Title v2');
+    const [first, second] = libraryStore.getState().tracks;
+    expect(first?.youtubeVideoId).toBe('sureVideo01');
+    expect(first?.youtubeMatchConfirmed).toBe('auto');
+    expect(second?.youtubeVideoId).toBeUndefined();
+  });
+
   it('SettingsWorkspace quick access opens a folded section and scrolls to it', async () => {
     setTestElectronApi(createMockElectronApi());
     const scrolled: string[] = [];

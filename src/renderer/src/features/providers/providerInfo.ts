@@ -22,7 +22,7 @@ export const PROVIDER_LABELS: Record<ProviderId, string> = {
 /** Limusic's note also carries its privacy disclosure. */
 export const PROVIDER_AVAILABILITY: Record<ProviderId, string> = {
   limusic:
-    'On and first by default. Each lookup needs a YouTube Music match and sends video ID, title, artist, and length (GET lookup-only).',
+    'On and first by default. Each lookup needs a YouTube Music match and sends video ID, title, artist, and length (GET lookup-only). Batch searches YouTube Music by title and artist to find each missing match.',
   lrclib: 'Synced and plain lyrics. No sign-in.',
   boidu: 'Word-by-word and synced. No sign-in for songs it has already cached.',
   unison: 'Community lyrics. No sign-in.',

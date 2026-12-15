@@ -126,7 +126,8 @@ export function BatchWorkspace() {
             </h1>
             <p className="text-xs text-[var(--text-secondary)]">
               Respects provider priority, holds line-synced results while a word-capable source is
-              pending, and skips removed fingerprints.
+              pending, and skips removed fingerprints. With Limusic on, unlinked tracks are matched
+              on YouTube Music first.
             </p>
           </div>
 
@@ -327,6 +328,23 @@ export function BatchWorkspace() {
                         {res.provider && (
                           <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 text-[var(--accent)]">
                             {res.provider} ({res.lyricType})
+                          </span>
+                        )}
+                        {res.youtubeMatch && (
+                          <span
+                            title={`${res.youtubeMatch.title} · ${res.youtubeMatch.artist} (${res.youtubeMatch.videoId}). ${
+                              res.youtubeMatch.sure
+                                ? 'Linked to this track. Change it in Discover if it is wrong.'
+                                : 'Not saved to the track. Choose the right video in Discover.'
+                            }`}
+                            className={`max-w-64 truncate rounded px-2 py-0.5 ${
+                              res.youtubeMatch.sure
+                                ? 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                                : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
+                            }`}
+                          >
+                            {res.youtubeMatch.sure ? 'Video linked' : 'Unsure video'}:{' '}
+                            {res.youtubeMatch.title}
                           </span>
                         )}
                         {res.reviewReasons?.map((r) => (

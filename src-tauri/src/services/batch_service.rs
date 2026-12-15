@@ -6,17 +6,21 @@ use tokio::sync::Mutex;
 
 use crate::audio::save_pipeline::{run_save_pipeline, SavePipelineInput, UnloadForSaveFn};
 use crate::library::scanner::build_track_info;
-use crate::lyrics::{extract_line_roles, serialize_lyrics};
+use crate::lyrics::{
+    core_title, extract_line_roles, pick_video, serialize_lyrics, split_artist_credits, VideoPick,
+    VideoTarget,
+};
 use crate::persistence::{
     DraftsStore, LayerRecordStore, RemovedLyricsStore, ResolvedSecrets,
 };
+use crate::providers::adapters::ytmusic_innertube::search_song_hits;
 use crate::providers::http_client::ProviderHttpClient;
 use crate::providers::orchestrator::{search_track_with_priority, OrchestratorConfig};
 use crate::providers::search_cache::LyricsSearchCache;
 use crate::types::{
     AppSettings, BatchFetchItemResult, BatchFetchStatus, BatchProgressUpdate, BatchSaveItemResult,
-    BatchSaveTrackInput, LyricType, ProviderErrorCode, ProviderId, ProviderSearchQuery,
-    ProviderSearchResult, SaveResult, TrackInfo,
+    BatchSaveTrackInput, BatchVideoMatch, LyricType, ProviderErrorCode, ProviderId,
+    ProviderSearchQuery, ProviderSearchResult, SaveResult, TrackInfo,
 };
 
 /// Connection failures in a row after which a source is left out of the rest of a batch.
@@ -75,6 +79,7 @@ fn unmatched(track_id: &str, file_name: &str, status: BatchFetchStatus) -> Batch
         review_reasons: None,
         line_roles: None,
         region_blocked: None,
+        youtube_match: None,
     }
 }
 
@@ -83,6 +88,71 @@ fn canceled(track_id: &str, file_name: &str) -> BatchFetchItemResult {
         error_message: Some("Canceled by user.".to_string()),
         ..unmatched(track_id, file_name, BatchFetchStatus::Canceled)
     }
+}
+
+/// Searches YouTube Music for the track's recording, a second time with a plainer query if
+/// the first finds no sure pick. `Err` means the search itself failed.
+async fn find_video(
+    query: &ProviderSearchQuery,
+    tolerance_sec: f64,
+    secrets: &ResolvedSecrets,
+    http: &ProviderHttpClient,
+) -> Result<Option<VideoPick>, ()> {
+    let target = VideoTarget {
+        title: &query.title,
+        artist: &query.artist,
+        album: query.album.as_deref().unwrap_or(""),
+        duration_sec: query.duration_sec,
+    };
+    let full = format!("{} {}", query.title, query.artist);
+    let first_artist = split_artist_credits(&query.artist).into_iter().next();
+    let plain = format!(
+        "{} {}",
+        core_title(&query.title),
+        first_artist.unwrap_or_default()
+    );
+
+    let mut hits = Vec::new();
+    let mut pick = None;
+    for (attempt, text) in [full.trim(), plain.trim()].into_iter().enumerate() {
+        if attempt > 0 && text == full.trim() {
+            break;
+        }
+        match search_song_hits(text, secrets, http).await {
+            Ok(found) => hits.extend(found),
+            Err((_, message)) => {
+                crate::logging::warn("batch", &format!("Video search failed: {message}"));
+                // A doubtful pick from the first search is still worth keeping.
+                return if attempt == 0 { Err(()) } else { Ok(pick) };
+            }
+        }
+        pick = pick_video(target, &hits, tolerance_sec);
+        if pick.as_ref().is_some_and(|p| p.sure) {
+            break;
+        }
+    }
+    Ok(pick)
+}
+
+/// Writes the sure picks of a run onto tracks that still have no video. Returns whether
+/// anything changed. A link chosen while the batch ran is left alone.
+pub fn link_sure_videos(tracks: &mut [TrackInfo], results: &[BatchFetchItemResult]) -> bool {
+    let mut changed = false;
+    for result in results {
+        let Some(found) = result.youtube_match.as_ref().filter(|m| m.sure) else {
+            continue;
+        };
+        if let Some(track) = tracks
+            .iter_mut()
+            .find(|t| t.id == result.track_id && t.youtube_video_id.is_none())
+        {
+            track.youtube_video_id = Some(found.video_id.clone());
+            track.youtube_match_confidence = Some("sure".to_string());
+            track.youtube_match_confirmed = Some("auto".to_string());
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub struct BatchService {
@@ -138,6 +208,7 @@ impl BatchService {
         let mut succeeded = 0usize;
         let mut failed = 0usize;
         let mut health = SourceHealth::default();
+        let mut video_search_misses = 0u32;
 
         for (idx, tid) in track_ids.iter().enumerate() {
             if self.cancel_flag.load(Ordering::SeqCst) {
@@ -171,7 +242,7 @@ impl BatchService {
                 current_file_name: Some(track.file_name.clone()),
             });
 
-            let query = ProviderSearchQuery {
+            let mut query = ProviderSearchQuery {
                 title: if track.metadata.title.trim().is_empty() {
                     track.file_name.clone()
                 } else {
@@ -197,6 +268,34 @@ impl BatchService {
             let mut track_settings = settings.clone();
             for p in &mut track_settings.providers {
                 p.enabled &= !health.gave_up(p.id);
+            }
+
+            // Limusic looks lyrics up by video ID, so an unlinked track needs one found first.
+            let wants_video = query.youtube_video_id.is_none()
+                && video_search_misses < GIVE_UP_AFTER
+                && track_settings
+                    .providers
+                    .iter()
+                    .any(|p| p.id == ProviderId::Limusic && p.enabled);
+            let mut youtube_match = None;
+            if wants_video {
+                match find_video(&query, settings.duration_tolerance_sec, secrets, http).await {
+                    Ok(pick) => {
+                        video_search_misses = 0;
+                        if let Some(VideoPick { hit, sure }) = pick {
+                            query.youtube_video_id = Some(hit.video_id.clone());
+                            query.youtube_match_confidence =
+                                Some(if sure { "sure" } else { "unsure" }.to_string());
+                            youtube_match = Some(BatchVideoMatch {
+                                video_id: hit.video_id,
+                                title: hit.title,
+                                artist: hit.artist,
+                                sure,
+                            });
+                        }
+                    }
+                    Err(()) => video_search_misses += 1,
+                }
             }
 
             let summary = search_track_with_priority(
@@ -241,6 +340,7 @@ impl BatchService {
                     raw_lyrics: Some(serialized),
                     line_roles,
                     region_blocked,
+                    youtube_match,
                     ..unmatched(&track.id, &track.file_name, BatchFetchStatus::Matched)
                 };
                 if best.likely_match && best.lyric_type != LyricType::Plain {
@@ -262,6 +362,7 @@ impl BatchService {
                 failed += 1;
                 let mut missed = BatchFetchItemResult {
                     region_blocked,
+                    youtube_match,
                     ..unmatched(&track.id, &track.file_name, BatchFetchStatus::NoMatch)
                 };
                 if unreachable {

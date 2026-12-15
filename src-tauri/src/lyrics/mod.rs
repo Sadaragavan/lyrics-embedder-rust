@@ -3,6 +3,7 @@ pub mod layer_builder;
 pub mod matching;
 pub mod parser;
 pub mod ttml;
+pub mod video_match;
 
 pub use fingerprint::{
     compute_lyric_fingerprint, extract_snippet_lines, REMOVED_LYRICS_MAX_RECORDS,
@@ -19,3 +20,4 @@ pub use parser::{
     reorder_by_role_priority, serialize_lyrics, strip_word_timestamps,
 };
 pub use ttml::parse_ttml_to_lrc;
+pub use video_match::{core_title, pick_video, VideoHit, VideoPick, VideoTarget};
