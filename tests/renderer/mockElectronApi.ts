@@ -59,10 +59,21 @@ export function createMockElectronApi(overrides?: Partial<ElectronApi>): Electro
     loadDrafts: vi.fn(async () => ({})),
     saveDraft: vi.fn(async () => undefined),
     deleteDraft: vi.fn(async () => undefined),
+    getBatchPlan: vi.fn(async () => ({
+      machine: { logicalCores: 8, totalMemoryMb: 7680, freeMemoryMb: 3500 },
+      options: [
+        { id: 'gentle', label: 'Gentle', parallelTracks: 1, description: 'One song at a time.' },
+        { id: 'balanced', label: 'Balanced', parallelTracks: 4, description: 'Several at once.' },
+        { id: 'fast', label: 'Fast', parallelTracks: 8, description: 'As many as it suits.' },
+      ],
+      recommendedId: 'balanced',
+      reason: 'Plenty of memory and processor threads.',
+    })),
     batchFetchLyrics: vi.fn(async () => []),
     batchCancelFetch: vi.fn(async () => undefined),
     batchSaveLyrics: vi.fn(async () => []),
     onBatchProgress: vi.fn(() => () => undefined),
+    onBatchTrack: vi.fn(() => () => undefined),
     onMenuAction: vi.fn(() => () => undefined),
     searchLyrics: vi.fn(async (req) => ({
       trackId: req.trackId,

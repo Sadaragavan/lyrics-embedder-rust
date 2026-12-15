@@ -63,7 +63,7 @@ use crate::services::network_blocker::NetworkBlockerService;
 use crate::state::AppState;
 use crate::types::{
     AppSettings, AudioFormat, BatchFetchItemResult, BatchFetchStatus, BatchProgressUpdate,
-    BatchSaveTrackInput, DraftEntry, LyricLayerRole, LyricSourceKind, LyricStatusBadge, LyricType,
+    BatchSaveTrackInput, BatchTrackUpdate, DraftEntry, LyricLayerRole, LyricSourceKind, LyricStatusBadge, LyricType,
     ProviderConfig, ProviderErrorCode, ProviderId, ProviderSearchCandidate, ProviderSearchQuery,
     PriorityEntry, ProviderSearchResult, RemoveLyricInput, SaveMode, SecretKeyName, TrackInfo,
     TrackMetadata,
@@ -2964,6 +2964,17 @@ impl BatchRun {
         tracks: &[TrackInfo],
         on_progress: impl Fn(BatchProgressUpdate) + Send + Sync,
     ) -> Vec<BatchFetchItemResult> {
+        self.fetch_with(service, tracks, 4, on_progress, |_| {}).await
+    }
+
+    async fn fetch_with(
+        &self,
+        service: &BatchService,
+        tracks: &[TrackInfo],
+        parallel: usize,
+        on_progress: impl Fn(BatchProgressUpdate) + Send + Sync,
+        on_track: impl Fn(BatchTrackUpdate) + Send + Sync,
+    ) -> Vec<BatchFetchItemResult> {
         let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
         // A new cache each time, so an earlier run cannot answer for this one.
         let cache = LyricsSearchCache::new(&make_temp_dir("batch-cache"));
@@ -2976,7 +2987,9 @@ impl BatchRun {
                 &cache,
                 &RemovedLyricsStore::new(&self.dir),
                 &self.http,
+                parallel,
                 on_progress,
+                on_track,
             )
             .await
             .unwrap()
@@ -3405,6 +3418,77 @@ async fn test_batch_works_on_several_tracks_at_once_and_keeps_their_order() {
     let steps = steps.into_inner().unwrap();
     assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0), "{steps:?}");
     assert_eq!(steps.last(), Some(&(10, 10, 0)));
+}
+
+#[tokio::test]
+async fn test_batch_follows_the_chosen_width_and_reports_each_track() {
+    let mut env = ProviderTestEnv::new();
+    let lrclib = spawn_slow_loopback(batch_lrclib_reply);
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &lrclib.base_url);
+
+    let mut run = BatchRun::new("batch-width");
+    run.settings.providers.retain(|p| p.id == ProviderId::Lrclib);
+    let mut tracks: Vec<TrackInfo> = (0..6)
+        .map(|n| batch_track(&run.dir, &format!("t{n}"), &format!("Song {}", n % 5 + 1)))
+        .collect();
+    tracks[5].metadata.title = "Unknown".to_string();
+    let updates = std::sync::Mutex::new(Vec::new());
+
+    let results = run
+        .fetch_with(&BatchService::new(), &tracks, 2, |_| {}, |u| updates.lock().unwrap().push(u))
+        .await;
+
+    assert_eq!(lrclib.most_at_once.load(Ordering::SeqCst), 2);
+    let updates = updates.into_inner().unwrap();
+    assert_eq!(updates.len(), 12);
+    for track in &tracks {
+        let mine: Vec<&BatchTrackUpdate> =
+            updates.iter().filter(|u| u.track_id == track.id).collect();
+        // Each track is first reported as being searched, then as finished.
+        assert_eq!(mine.len(), 2, "{}", track.id);
+        assert_eq!(mine[0].status, None);
+        assert!(mine[0].elapsed_ms.is_none());
+        assert!(mine[1].status.is_some());
+        assert!(mine[1].elapsed_ms.is_some_and(|ms| ms >= 100), "{:?}", mine[1]);
+    }
+    let last = updates.iter().find(|u| u.track_id == "t0" && u.status.is_some()).unwrap();
+    assert_eq!(last.status, Some(BatchFetchStatus::Matched));
+    assert_eq!(last.provider, Some(ProviderId::Lrclib));
+    assert_eq!(results[5].status, BatchFetchStatus::NoMatch);
+
+    // A width that makes no sense is brought into range.
+    let one = std::sync::atomic::AtomicUsize::new(0);
+    run.fetch_with(&BatchService::new(), &tracks[..2], 0, |_| {}, |u| {
+        if u.status.is_none() {
+            one.fetch_add(1, Ordering::SeqCst);
+        }
+    })
+    .await;
+    assert_eq!(one.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_canceled_batch_still_reports_the_tracks_it_skipped() {
+    let mut env = ProviderTestEnv::new();
+    let closed = format!("http://127.0.0.1:{}", reserve_closed_port());
+    env.set("LRC_EMBEDDER_TEST_LRCLIB_URL", &closed);
+    set_batch_netease(&mut env, &closed);
+
+    let run = BatchRun::new("batch-canceled-updates");
+    let tracks: Vec<TrackInfo> = (1..=4)
+        .map(|n| batch_track(&run.dir, &format!("t{n}"), &format!("Song {n}")))
+        .collect();
+    let service = BatchService::new();
+    let updates = std::sync::Mutex::new(Vec::new());
+
+    run.fetch_with(&service, &tracks, 2, |_| service.cancel(), |u| updates.lock().unwrap().push(u))
+        .await;
+
+    let updates = updates.into_inner().unwrap();
+    for track in &tracks {
+        let last = updates.iter().rev().find(|u| u.track_id == track.id).unwrap();
+        assert_eq!(last.status, Some(BatchFetchStatus::Canceled), "{}", track.id);
+    }
 }
 
 #[tokio::test]

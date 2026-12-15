@@ -8,8 +8,10 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import type { BatchSaveTrackInput } from '../../../../shared/types';
+import type { BatchRunOptions, BatchSaveTrackInput } from '../../../../shared/types';
 import { ConfirmDialog } from '../dialogs/ConfirmDialog';
+import { BatchProgressPanel } from './BatchProgressPanel';
+import { BatchRunDialog } from './BatchRunDialog';
 import {
   batchStore,
   cancelBatchFetch,
@@ -41,6 +43,7 @@ export function BatchWorkspace() {
   const editor = useStore(editorStore);
   const [includeNeedsReview, setIncludeNeedsReview] = useState(false);
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
+  const [runDialogOpen, setRunDialogOpen] = useState(false);
 
   const targetTracks = useMemo(() => {
     if (scope === 'checked') {
@@ -146,7 +149,7 @@ export function BatchWorkspace() {
               <button
                 type="button"
                 disabled={targetTracks.length === 0}
-                onClick={() => void runBatchFetch(targetTracks.map((t) => t.id))}
+                onClick={() => setRunDialogOpen(true)}
                 data-testid="batch-fetch-btn"
                 className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--text-inverse)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
               >
@@ -261,6 +264,14 @@ export function BatchWorkspace() {
               />
             </div>
           </div>
+        )}
+
+        {batch.runTrackIds && batch.runTrackIds.length > 0 && (
+          <BatchProgressPanel
+            trackIds={batch.runTrackIds}
+            tracks={trackById}
+            progress={batch.trackProgress ?? {}}
+          />
         )}
       </div>
 
@@ -387,6 +398,19 @@ export function BatchWorkspace() {
           </div>
         )}
       </div>
+
+      <BatchRunDialog
+        open={runDialogOpen}
+        trackCount={targetTracks.length}
+        onCancel={() => setRunDialogOpen(false)}
+        onStart={(options: BatchRunOptions) => {
+          setRunDialogOpen(false);
+          void runBatchFetch(
+            targetTracks.map((t) => t.id),
+            options,
+          );
+        }}
+      />
 
       <ConfirmDialog
         open={confirmSaveOpen}

@@ -1,6 +1,8 @@
 import type {
   BatchFetchItemResult,
   BatchProgressUpdate,
+  BatchRunOptions,
+  BatchTrackUpdate,
   BatchSaveItemResult,
   BatchSaveTrackInput,
 } from '../../../shared/types';
@@ -23,6 +25,9 @@ export interface BatchState {
   progress: BatchProgressUpdate | null;
   fetchResults: BatchFetchItemResult[];
   saveResults: BatchSaveItemResult[];
+  /** The tracks of the latest fetch, in order, and how far each has got. */
+  runTrackIds?: string[];
+  trackProgress?: Record<string, BatchTrackUpdate>;
 }
 
 export const batchStore = createStore<BatchState>({
@@ -33,12 +38,49 @@ export const batchStore = createStore<BatchState>({
 });
 
 let progressUnsub: (() => void) | null = null;
+let trackUnsub: (() => void) | null = null;
+
+/** Drops the event listeners so the next run attaches to whichever API is current (tests swap it). */
+export function resetBatchSubscriptions(): void {
+  progressUnsub?.();
+  trackUnsub?.();
+  progressUnsub = null;
+  trackUnsub = null;
+}
 
 function ensureBatchProgressSub(): void {
-  if (progressUnsub) return;
-  progressUnsub = getElectronApi().onBatchProgress((update) => {
-    batchStore.setState((s) => ({ ...s, progress: update }));
-  });
+  if (!progressUnsub) {
+    progressUnsub = getElectronApi().onBatchProgress((update) => {
+      batchStore.setState((s) => ({ ...s, progress: update }));
+    });
+  }
+  if (!trackUnsub) {
+    trackUnsub = getElectronApi().onBatchTrack((update) => {
+      batchStore.setState((s) => ({
+        ...s,
+        trackProgress: { ...s.trackProgress, [update.trackId]: update },
+      }));
+    });
+  }
+}
+
+/** The final outcome of every track, from the results that are the source of truth. */
+function settledProgress(
+  current: Record<string, BatchTrackUpdate> | undefined,
+  results: readonly BatchFetchItemResult[],
+): Record<string, BatchTrackUpdate> {
+  const next = { ...current };
+  for (const r of results) {
+    if (next[r.trackId]?.status) continue;
+    next[r.trackId] = {
+      trackId: r.trackId,
+      status: r.status,
+      provider: r.provider,
+      lyricType: r.lyricType,
+      message: r.errorMessage ?? r.reviewReasons?.[0],
+    };
+  }
+  return next;
 }
 
 export function setBatchScope(scope: BatchScope): void {
@@ -70,7 +112,10 @@ function linkSureVideos(results: readonly BatchFetchItemResult[]): void {
   }
 }
 
-export async function runBatchFetch(trackIds: readonly string[]): Promise<BatchFetchItemResult[]> {
+export async function runBatchFetch(
+  trackIds: readonly string[],
+  options: BatchRunOptions,
+): Promise<BatchFetchItemResult[]> {
   ensureBatchProgressSub();
   batchStore.setState((s) => ({
     ...s,
@@ -79,11 +124,18 @@ export async function runBatchFetch(trackIds: readonly string[]): Promise<BatchF
     progress: startingProgress(trackIds.length),
     fetchResults: [],
     saveResults: [],
+    runTrackIds: [...trackIds],
+    trackProgress: {},
   }));
 
   try {
-    const results = await getElectronApi().batchFetchLyrics([...trackIds]);
-    batchStore.setState((s) => ({ ...s, running: false, fetchResults: results }));
+    const results = await getElectronApi().batchFetchLyrics([...trackIds], options);
+    batchStore.setState((s) => ({
+      ...s,
+      running: false,
+      fetchResults: results,
+      trackProgress: settledProgress(s.trackProgress, results),
+    }));
     linkSureVideos(results);
     const okCount = results.filter((r) => r.status === 'matched').length;
     addToast('info', 'Batch fetch finished', `Matched ${okCount} of ${results.length} tracks.`);

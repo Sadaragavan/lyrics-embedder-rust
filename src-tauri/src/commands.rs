@@ -27,6 +27,7 @@ use crate::providers::orchestrator::{
 };
 use crate::services::ai_service::run_ai_transform;
 use crate::services::batch_service::link_sure_videos;
+use crate::services::machine_profile::{clamp_parallel, detect, plan_for, BatchPlan};
 use crate::state::AppState;
 use crate::types::{
     AddFolderDialogResult, AiTransformRequest, AiTransformResult, AppSettings,
@@ -680,6 +681,7 @@ pub async fn batch_fetch_lyrics(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     track_ids: Vec<String>,
+    parallel_tracks: Option<usize>,
 ) -> Result<Vec<BatchFetchItemResult>, String> {
     let tracks = {
         let g = state.library.read().map_err(|_| "Lock error".to_string())?;
@@ -688,6 +690,7 @@ pub async fn batch_fetch_lyrics(
     let settings = state.effective_settings();
     let secrets = state.secrets_store.get_resolved();
     let app_c = app.clone();
+    let app_t = app.clone();
 
     let results = state
         .batch_service
@@ -699,8 +702,12 @@ pub async fn batch_fetch_lyrics(
             &state.search_cache,
             &state.removed_store,
             &state.http_client,
+            clamp_parallel(parallel_tracks),
             move |progress| {
                 let _ = app_c.emit("batch:progress", progress);
+            },
+            move |update| {
+                let _ = app_t.emit("batch:track", update);
             },
         )
         .await
@@ -717,6 +724,12 @@ pub async fn batch_fetch_lyrics(
         }
     }
     Ok(results)
+}
+
+/// What this computer can offer a batch run, for the dialog shown before one starts.
+#[tauri::command]
+pub fn get_batch_plan() -> BatchPlan {
+    plan_for(detect())
 }
 
 #[tauri::command]

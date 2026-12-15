@@ -1,7 +1,10 @@
 import type { TrackInfo } from './audio';
 import type {
   BatchFetchItemResult,
+  BatchPlan,
   BatchProgressUpdate,
+  BatchRunOptions,
+  BatchTrackUpdate,
   BatchSaveItemResult,
   BatchSaveTrackInput,
   ConfirmLayerRolesRequest,
@@ -52,6 +55,8 @@ export const IPC_CHANNELS = {
   BATCH_CANCEL_FETCH: 'batch:cancel-fetch',
   BATCH_SAVE_LYRICS: 'batch:save-lyrics',
   BATCH_PROGRESS: 'batch:progress',
+  BATCH_TRACK: 'batch:track',
+  GET_BATCH_PLAN: 'batch:get-plan',
   UPDATE_SETTINGS: 'settings:update',
   RESET_SETTINGS: 'settings:reset',
   GET_SECRETS_STATUS: 'secrets:get-status',
@@ -237,10 +242,12 @@ export interface ElectronApi {
   loadDrafts(): Promise<Record<string, DraftEntry>>;
   saveDraft(entry: DraftEntry, lineRoles?: LyricLayerRole[][]): Promise<void>;
   deleteDraft(trackId: string): Promise<void>;
-  batchFetchLyrics(trackIds: string[]): Promise<BatchFetchItemResult[]>;
+  getBatchPlan(): Promise<BatchPlan>;
+  batchFetchLyrics(trackIds: string[], options?: BatchRunOptions): Promise<BatchFetchItemResult[]>;
   batchCancelFetch(): Promise<void>;
   batchSaveLyrics(items: BatchSaveTrackInput[]): Promise<BatchSaveItemResult[]>;
   onBatchProgress(cb: (update: BatchProgressUpdate) => void): () => void;
+  onBatchTrack(cb: (update: BatchTrackUpdate) => void): () => void;
   onMenuAction(cb: (action: MenuActionId) => void): () => void;
   searchLyrics(req: SearchLyricsInput): Promise<SearchLyricsResponse>;
   cancelSearch(req: CancelSearchInput): Promise<boolean>;

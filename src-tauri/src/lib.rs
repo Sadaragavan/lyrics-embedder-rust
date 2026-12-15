@@ -131,6 +131,7 @@ pub fn run() {
             commands::retry_provider_search,
             commands::batch_fetch_lyrics,
             commands::batch_cancel_fetch,
+            commands::get_batch_plan,
             commands::batch_save_lyrics,
             commands::update_settings,
             commands::reset_settings,

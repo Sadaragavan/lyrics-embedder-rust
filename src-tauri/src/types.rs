@@ -616,6 +616,23 @@ pub struct BatchProgressUpdate {
     pub current_file_name: Option<String>,
 }
 
+/// One track's step in a batch fetch. `status` is `None` while it is being searched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTrackUpdate {
+    pub track_id: String,
+    pub status: Option<BatchFetchStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lyric_type: Option<LyricType>,
+    /// How long the track took, once finished.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchFetchStatus {

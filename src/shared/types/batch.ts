@@ -30,10 +30,50 @@ export interface BatchProgressUpdate {
   currentFileName: string | null;
 }
 
+export type BatchFetchStatus = 'matched' | 'needs_review' | 'no_match' | 'error' | 'canceled';
+
+/** One track's step in a batch fetch. `status` is null while it is being searched. */
+export interface BatchTrackUpdate {
+  trackId: string;
+  status: BatchFetchStatus | null;
+  provider?: ProviderId;
+  lyricType?: LyricType;
+  /** How long the track took, once finished. */
+  elapsedMs?: number;
+  message?: string;
+}
+
+export interface MachineProfile {
+  /** Threads the program may run on at once. */
+  logicalCores: number;
+  totalMemoryMb: number | null;
+  freeMemoryMb: number | null;
+}
+
+export interface BatchSpeedOption {
+  id: string;
+  label: string;
+  /** How many songs are searched at once. */
+  parallelTracks: number;
+  description: string;
+}
+
+/** What this computer can offer a batch run, and the option that suits it. */
+export interface BatchPlan {
+  machine: MachineProfile;
+  options: BatchSpeedOption[];
+  recommendedId: string;
+  reason: string;
+}
+
+export interface BatchRunOptions {
+  parallelTracks: number;
+}
+
 export interface BatchFetchItemResult {
   trackId: string;
   fileName: string;
-  status: 'matched' | 'needs_review' | 'no_match' | 'error' | 'canceled';
+  status: BatchFetchStatus;
   provider?: ProviderId;
   lyricType?: LyricType;
   rawLyrics?: string;

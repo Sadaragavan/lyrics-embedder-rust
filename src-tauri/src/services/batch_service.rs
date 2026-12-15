@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::Mutex;
 
@@ -18,14 +19,12 @@ use crate::providers::concurrent::{next_finished, Task};
 use crate::providers::http_client::ProviderHttpClient;
 use crate::providers::orchestrator::{search_track_with_priority, OrchestratorConfig};
 use crate::providers::search_cache::LyricsSearchCache;
+use crate::services::machine_profile::clamp_parallel;
 use crate::types::{
     AppSettings, BatchFetchItemResult, BatchFetchStatus, BatchProgressUpdate, BatchSaveItemResult,
-    BatchSaveTrackInput, BatchVideoMatch, LyricType, ProviderErrorCode, ProviderId,
+    BatchSaveTrackInput, BatchTrackUpdate, BatchVideoMatch, LyricType, ProviderErrorCode, ProviderId,
     ProviderSearchQuery, ProviderSearchResult, SaveResult, TrackInfo,
 };
-
-/// Songs a batch works on at once.
-const PARALLEL_TRACKS: usize = 4;
 
 /// Connection failures in a row after which a source is left out of the rest of a batch.
 const GIVE_UP_AFTER: u32 = 3;
@@ -152,6 +151,20 @@ async fn find_video(
     Ok(pick)
 }
 
+fn finished_update(result: &BatchFetchItemResult, elapsed_ms: u64) -> BatchTrackUpdate {
+    BatchTrackUpdate {
+        track_id: result.track_id.clone(),
+        status: Some(result.status),
+        provider: result.provider,
+        lyric_type: result.lyric_type,
+        elapsed_ms: Some(elapsed_ms),
+        message: result
+            .error_message
+            .clone()
+            .or_else(|| result.review_reasons.as_ref().and_then(|r| r.first().cloned())),
+    }
+}
+
 fn batch_query(track: &TrackInfo) -> ProviderSearchQuery {
     ProviderSearchQuery {
         title: if track.metadata.title.trim().is_empty() {
@@ -192,6 +205,7 @@ struct TrackOutcome {
     searched: Vec<ProviderSearchResult>,
     /// Whether the video search worked, if one was made.
     video_search_ok: Option<bool>,
+    elapsed_ms: u64,
 }
 
 impl BatchRun<'_> {
@@ -255,6 +269,7 @@ impl BatchRun<'_> {
                 result: canceled(&track.id, &track.file_name),
                 searched: Vec::new(),
                 video_search_ok: None,
+                elapsed_ms: 0,
             };
         }
 
@@ -299,6 +314,7 @@ impl BatchRun<'_> {
             result,
             searched: summary.results,
             video_search_ok,
+            elapsed_ms: 0,
         }
     }
 }
@@ -348,7 +364,7 @@ impl BatchService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn fetch_batch<F>(
+    pub async fn fetch_batch<F, G>(
         &self,
         track_ids: &[String],
         tracks: &[TrackInfo],
@@ -357,11 +373,15 @@ impl BatchService {
         search_cache: &LyricsSearchCache,
         removed_store: &RemovedLyricsStore,
         http: &ProviderHttpClient,
+        parallel_tracks: usize,
         on_progress: F,
+        on_track: G,
     ) -> anyhow::Result<Vec<BatchFetchItemResult>>
     where
         F: Fn(BatchProgressUpdate) + Send + Sync,
+        G: Fn(BatchTrackUpdate) + Send + Sync,
     {
+        let parallel_tracks = clamp_parallel(Some(parallel_tracks));
         {
             let mut lock = self.running.lock().await;
             if *lock {
@@ -403,7 +423,7 @@ impl BatchService {
         };
 
         loop {
-            let width = if cautious { 1 } else { PARALLEL_TRACKS };
+            let width = if cautious { 1 } else { parallel_tracks };
             while next < total
                 && running.len() < width
                 && !self.cancel_flag.load(Ordering::SeqCst)
@@ -412,22 +432,39 @@ impl BatchService {
                 next += 1;
                 let Some(track) = find(id) else {
                     completed += 1;
-                    results[slot] = Some(BatchFetchItemResult {
+                    let missing = BatchFetchItemResult {
                         error_message: Some("Track missing from library.".to_string()),
                         ..unmatched(id, id, BatchFetchStatus::Error)
-                    });
+                    };
+                    on_track(finished_update(&missing, 0));
+                    results[slot] = Some(missing);
                     continue;
                 };
                 report(completed, succeeded, Some(track));
+                on_track(BatchTrackUpdate {
+                    track_id: track.id.clone(),
+                    status: None,
+                    provider: None,
+                    lyric_type: None,
+                    elapsed_ms: None,
+                    message: None,
+                });
 
                 let mut track_settings = settings.clone();
                 for p in &mut track_settings.providers {
                     p.enabled &= !health.gave_up(p.id);
                 }
                 let may_search_video = video_search_misses < GIVE_UP_AFTER;
+                let run = &run;
                 running.push((
                     slot,
-                    Box::pin(run.fetch_track(track, track_settings, may_search_video)),
+                    Box::pin(async move {
+                        let started = Instant::now();
+                        let mut outcome =
+                            run.fetch_track(track, track_settings, may_search_video).await;
+                        outcome.elapsed_ms = started.elapsed().as_millis() as u64;
+                        outcome
+                    }),
                 ));
             }
             if running.is_empty() {
@@ -445,6 +482,8 @@ impl BatchService {
             cautious = health.struggling(&outcome.searched)
                 || (outcome.video_search_ok == Some(false) && video_search_misses < GIVE_UP_AFTER);
 
+            on_track(finished_update(&outcome.result, outcome.elapsed_ms));
+
             completed += 1;
             succeeded += usize::from(outcome.result.status == BatchFetchStatus::Matched);
             results[slot] = Some(outcome.result);
@@ -459,7 +498,10 @@ impl BatchService {
             .zip(track_ids)
             .map(|(result, id)| {
                 result.unwrap_or_else(|| {
-                    canceled(id, find(id).map_or(id.as_str(), |t| t.file_name.as_str()))
+                    let skipped =
+                        canceled(id, find(id).map_or(id.as_str(), |t| t.file_name.as_str()));
+                    on_track(finished_update(&skipped, 0));
+                    skipped
                 })
             })
             .collect();

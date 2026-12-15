@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { parseLyrics } from '../../src/shared/lyrics';
 import type {
+  BatchFetchItemResult,
   BatchProgressUpdate,
   BatchSaveTrackInput,
+  BatchTrackUpdate,
   RemovedLyricRecord,
   TrackInfo,
 } from '../../src/shared/types';
@@ -13,7 +15,7 @@ import { YtmStartupPrompt } from '../../src/renderer/src/features/dialogs/YtmSta
 import { RemovedLyricsWorkspace } from '../../src/renderer/src/features/removed/RemovedLyricsWorkspace';
 import { SettingsWorkspace } from '../../src/renderer/src/features/settings/SettingsWorkspace';
 import { setTestElectronApi } from '../../src/renderer/src/services/electronBridge';
-import { batchStore } from '../../src/renderer/src/stores/batchStore';
+import { batchStore, resetBatchSubscriptions } from '../../src/renderer/src/stores/batchStore';
 import {
   editorStore,
   ensureTrackEditorSession,
@@ -57,6 +59,14 @@ function makeTrack(id: string, format: 'flac' | 'wav', hasLyrics = false): Track
   };
 }
 
+/** Opens the run dialog and accepts the recommended option. */
+async function startBatch(user: ReturnType<typeof userEvent.setup>): Promise<void> {
+  await user.click(screen.getByTestId('batch-fetch-btn'));
+  const start = await screen.findByTestId('batch-start-btn');
+  await waitFor(() => expect((start as HTMLButtonElement).disabled).toBe(false));
+  await user.click(start);
+}
+
 describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => {
   beforeEach(() => {
     setSettingsSnapshot({
@@ -71,6 +81,7 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
 
   afterEach(() => {
     cleanup();
+    resetBatchSubscriptions();
     window.localStorage.clear();
     batchStore.setState({
       running: false,
@@ -171,9 +182,11 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
     const user = userEvent.setup();
     render(<BatchWorkspace />);
 
-    await user.click(screen.getByTestId('batch-fetch-btn'));
+    await startBatch(user);
     await waitFor(() => {
-      expect(batchFetchLyrics).toHaveBeenCalledWith([flacTrack.id, wavTrack.id]);
+      expect(batchFetchLyrics).toHaveBeenCalledWith([flacTrack.id, wavTrack.id], {
+        parallelTracks: 4,
+      });
       expect(screen.getByTestId('batch-progress-bar').textContent).toContain('2/2 (100%)');
     });
 
@@ -239,7 +252,7 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
 
     const user = userEvent.setup();
     const view = render(<BatchWorkspace />);
-    await user.click(screen.getByTestId('batch-fetch-btn'));
+    await startBatch(user);
 
     // A source the run could not reach is switched off.
     await waitFor(() => {
@@ -265,7 +278,7 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
 
     batchFetchLyrics.mockResolvedValueOnce([]);
     await user.click(screen.getByRole('button', { name: /All Tracks/ }));
-    await user.click(screen.getByTestId('batch-fetch-btn'));
+    await startBatch(user);
     await waitFor(() => {
       expect(screen.getByTestId('batch-row-s1').textContent).not.toContain('Saved');
     });
@@ -289,7 +302,7 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
 
     const user = userEvent.setup();
     render(<BatchWorkspace />);
-    await user.click(screen.getByTestId('batch-fetch-btn'));
+    await startBatch(user);
 
     await waitFor(() => {
       expect(screen.getByTestId('batch-row-v1').textContent).toContain('Video linked: Title v1');
@@ -299,6 +312,102 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
     expect(first?.youtubeVideoId).toBe('sureVideo01');
     expect(first?.youtubeMatchConfirmed).toBe('auto');
     expect(second?.youtubeVideoId).toBeUndefined();
+  });
+
+  it('lets the person pick how the batch runs, then lists each track as it goes', async () => {
+    const a = makeTrack('p1', 'flac', false);
+    const b = makeTrack('p2', 'flac', false);
+    const c = makeTrack('p3', 'flac', false);
+    let sendTrack: ((u: BatchTrackUpdate) => void) | null = null;
+    let finish: ((r: BatchFetchItemResult[]) => void) | null = null;
+    const batchFetchLyrics = vi.fn(
+      () => new Promise<BatchFetchItemResult[]>((resolve) => (finish = resolve)),
+    );
+    setTestElectronApi(
+      createMockElectronApi({
+        batchFetchLyrics,
+        onBatchTrack: vi.fn((cb) => {
+          sendTrack = cb;
+          return () => undefined;
+        }),
+      }),
+    );
+    libraryStore.setState((s) => ({ ...s, tracks: [a, b, c] }));
+
+    const user = userEvent.setup();
+    render(<BatchWorkspace />);
+    await user.click(screen.getByTestId('batch-fetch-btn'));
+
+    // The dialog shows the computer and recommends an option; the person can pick another.
+    expect((await screen.findByTestId('batch-machine')).textContent).toContain('8 processor threads');
+    expect(screen.getByTestId('batch-speed-balanced').textContent).toContain('Recommended');
+    expect(screen.getByTestId('batch-speed-balanced').getAttribute('aria-checked')).toBe('true');
+    await user.click(screen.getByTestId('batch-speed-fast'));
+    await user.click(screen.getByTestId('batch-start-btn'));
+    expect(batchFetchLyrics).toHaveBeenCalledWith(['p1', 'p2', 'p3'], { parallelTracks: 8 });
+
+    const stateOf = (id: string): string | null =>
+      screen.getByTestId(`batch-track-${id}`).getAttribute('data-state');
+    await waitFor(() => expect(stateOf('p1')).toBe('waiting'));
+
+    act(() => {
+      sendTrack?.({ trackId: 'p1', status: null });
+      sendTrack?.({ trackId: 'p2', status: null });
+      sendTrack?.({ trackId: 'p1', status: 'matched', provider: 'lrclib', lyricType: 'synced', elapsedMs: 1500 });
+    });
+    expect([stateOf('p1'), stateOf('p2'), stateOf('p3')]).toEqual(['matched', 'searching', 'waiting']);
+    expect(screen.getByTestId('batch-track-p1').textContent).toContain('lrclib (synced) · 1.5s');
+    expect(screen.getByTestId('batch-track-panel').textContent).toContain(
+      '1 searching · 1 waiting · 1 finished',
+    );
+
+    // The panel folds away to its summary and opens again.
+    const toggle = screen.getByRole('button', { name: /Progress by track/ });
+    await user.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('batch-track-p1')).toBeNull();
+    await user.click(toggle);
+    expect(screen.getByTestId('batch-track-p1')).toBeTruthy();
+
+    // Results settle any track whose last report was missed.
+    act(() => {
+      finish?.([
+        { trackId: 'p1', fileName: a.fileName, status: 'matched' },
+        { trackId: 'p2', fileName: b.fileName, status: 'no_match' },
+        { trackId: 'p3', fileName: c.fileName, status: 'error', errorMessage: 'Offline' },
+      ]);
+    });
+    await waitFor(() => expect(stateOf('p3')).toBe('error'));
+    expect(stateOf('p2')).toBe('no_match');
+    expect(screen.getByTestId('batch-track-p3').textContent).toContain('Offline');
+
+    // The choice is remembered for next time.
+    cleanup();
+    render(<BatchWorkspace />);
+    await user.click(screen.getByTestId('batch-fetch-btn'));
+    await waitFor(() =>
+      expect(screen.getByTestId('batch-speed-fast').getAttribute('aria-checked')).toBe('true'),
+    );
+  });
+
+  it('still starts when the computer cannot be read', async () => {
+    const track = makeTrack('q1', 'flac', false);
+    const batchFetchLyrics = vi.fn(async () => []);
+    setTestElectronApi(
+      createMockElectronApi({
+        batchFetchLyrics,
+        getBatchPlan: vi.fn(async () => {
+          throw new Error('unavailable');
+        }),
+      }),
+    );
+    libraryStore.setState((s) => ({ ...s, tracks: [track] }));
+
+    const user = userEvent.setup();
+    render(<BatchWorkspace />);
+    await startBatch(user);
+
+    expect(batchFetchLyrics).toHaveBeenCalledWith(['q1'], { parallelTracks: 2 });
   });
 
   it('SettingsWorkspace quick access opens a folded section and scrolls to it', async () => {
