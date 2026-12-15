@@ -40,6 +40,8 @@ pub struct BatchSpeedOption {
 pub struct BatchPlan {
     pub machine: MachineProfile,
     pub options: Vec<BatchSpeedOption>,
+    /// The most songs a batch may work on at once; the slider's upper end.
+    pub max_parallel_tracks: usize,
     pub recommended_id: String,
     /// Why the recommendation is what it is, in a sentence.
     pub reason: String,
@@ -193,6 +195,7 @@ pub fn plan_for(machine: MachineProfile) -> BatchPlan {
                 "As many songs at once as this computer suits. The app may feel slower, and some lyric services may refuse requests that arrive too quickly.",
             ),
         ],
+        max_parallel_tracks: MAX_PARALLEL_TRACKS,
         recommended_id: recommended_id.to_string(),
         reason: reason.to_string(),
     }
@@ -252,6 +255,7 @@ mod tests {
                     "{cores} cores, {total:?}: {w:?}"
                 );
                 assert!(w[2] <= MAX_PARALLEL_TRACKS);
+                assert_eq!(plan.max_parallel_tracks, MAX_PARALLEL_TRACKS);
                 assert!(plan.options.iter().any(|o| o.id == plan.recommended_id));
             }
         }

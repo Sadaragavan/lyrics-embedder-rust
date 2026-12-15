@@ -66,6 +66,7 @@ export function createMockElectronApi(overrides?: Partial<ElectronApi>): Electro
         { id: 'balanced', label: 'Balanced', parallelTracks: 4, description: 'Several at once.' },
         { id: 'fast', label: 'Fast', parallelTracks: 8, description: 'As many as it suits.' },
       ],
+      maxParallelTracks: 8,
       recommendedId: 'balanced',
       reason: 'Plenty of memory and processor threads.',
     })),

@@ -3,13 +3,14 @@ import { Cpu, X } from 'lucide-react';
 import type { BatchPlan, BatchRunOptions } from '../../../../shared/types';
 import { getElectronApi } from '../../services/electronBridge';
 
-const CHOICE_KEY = 'le4.batch.speed';
+const CHOICE_KEY = 'le4.batch.parallel';
 // Used when the computer cannot be read, which is the gentle side of a middle choice.
 const FALLBACK_PARALLEL = 2;
 
-function savedChoice(): string | null {
+function savedChoice(): number | null {
   try {
-    return window.localStorage.getItem(CHOICE_KEY);
+    const value = Number(window.localStorage.getItem(CHOICE_KEY));
+    return Number.isInteger(value) && value >= 1 ? value : null;
   } catch {
     return null;
   }
@@ -30,7 +31,8 @@ export interface BatchRunDialogProps {
 export function BatchRunDialog({ open, trackCount, onStart, onCancel }: BatchRunDialogProps) {
   const [plan, setPlan] = useState<BatchPlan | null>(null);
   const [failed, setFailed] = useState(false);
-  const [choice, setChoice] = useState<string | null>(null);
+  // How many songs run at once: a preset's number, or anything the slider is moved to.
+  const [parallel, setParallel] = useState(FALLBACK_PARALLEL);
 
   useEffect(() => {
     if (!open) return;
@@ -42,9 +44,10 @@ export function BatchRunDialog({ open, trackCount, onStart, onCancel }: BatchRun
       .then((loaded) => {
         if (!alive) return;
         const remembered = savedChoice();
+        const recommended = loaded.options.find((o) => o.id === loaded.recommendedId);
         setPlan(loaded);
-        setChoice(
-          loaded.options.some((o) => o.id === remembered) ? remembered : loaded.recommendedId,
+        setParallel(
+          Math.min(remembered ?? recommended?.parallelTracks ?? FALLBACK_PARALLEL, loaded.maxParallelTracks),
         );
       })
       .catch(() => alive && setFailed(true));
@@ -67,19 +70,19 @@ export function BatchRunDialog({ open, trackCount, onStart, onCancel }: BatchRun
 
   if (!open) return null;
 
-  const selected = plan?.options.find((o) => o.id === choice);
-  const parallelTracks = selected?.parallelTracks ?? FALLBACK_PARALLEL;
   const ready = plan !== null || failed;
+  const comfortable = plan?.options.find((o) => o.id === 'fast')?.parallelTracks ?? null;
+  const beyondComfort = comfortable !== null && parallel > comfortable;
 
   const start = (): void => {
-    if (selected) {
+    if (plan) {
       try {
-        window.localStorage.setItem(CHOICE_KEY, selected.id);
+        window.localStorage.setItem(CHOICE_KEY, String(parallel));
       } catch {
         // Not remembering the choice is harmless.
       }
     }
-    onStart({ parallelTracks });
+    onStart({ parallelTracks: parallel });
   };
 
   return (
@@ -127,14 +130,14 @@ export function BatchRunDialog({ open, trackCount, onStart, onCancel }: BatchRun
         {plan && (
           <div role="radiogroup" aria-label="Batch speed" className="mt-3 space-y-2">
             {plan.options.map((option) => {
-              const active = option.id === choice;
+              const active = option.parallelTracks === parallel;
               return (
                 <button
                   key={option.id}
                   type="button"
                   role="radio"
                   aria-checked={active}
-                  onClick={() => setChoice(option.id)}
+                  onClick={() => setParallel(option.parallelTracks)}
                   data-testid={`batch-speed-${option.id}`}
                   className={`w-full rounded-lg border px-3 py-2 text-left text-xs transition ${
                     active
@@ -161,6 +164,46 @@ export function BatchRunDialog({ open, trackCount, onStart, onCancel }: BatchRun
                 </button>
               );
             })}
+          </div>
+        )}
+
+
+        {plan && (
+          <div className="mt-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5">
+            <label
+              htmlFor="batch-parallel-slider"
+              className="flex items-center justify-between gap-2 text-xs"
+            >
+              <span className="font-semibold text-[var(--text-primary)]">Songs at a time</span>
+              <span
+                data-testid="batch-parallel-value"
+                className="font-mono text-[11px] text-[var(--text-secondary)]"
+              >
+                {parallel}
+              </span>
+            </label>
+            <input
+              id="batch-parallel-slider"
+              data-testid="batch-parallel-slider"
+              type="range"
+              min={1}
+              max={plan.maxParallelTracks}
+              step={1}
+              value={parallel}
+              onChange={(e) => setParallel(Number(e.target.value))}
+              aria-valuetext={`${parallel} ${parallel === 1 ? 'song' : 'songs'} at a time`}
+              className="mt-2 w-full accent-[var(--accent)]"
+            />
+            <div className="mt-0.5 flex justify-between text-[10px] text-[var(--text-muted)]">
+              <span>1 · lightest</span>
+              <span>{plan.maxParallelTracks} · quickest</span>
+            </div>
+            {beyondComfort && (
+              <p data-testid="batch-parallel-warning" className="mt-1.5 text-[11px] text-[var(--status-warn)]">
+                That is more than this computer suits. The app may slow down, and some lyric
+                services may refuse requests that arrive too quickly.
+              </p>
+            )}
           </div>
         )}
 

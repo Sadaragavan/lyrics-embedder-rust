@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { parseLyrics } from '../../src/shared/lyrics';
 import type {
@@ -408,6 +408,66 @@ describe('M6 Workspaces & Dialogs: Batch, Removed, Settings, YTM Prompt', () => 
     await startBatch(user);
 
     expect(batchFetchLyrics).toHaveBeenCalledWith(['q1'], { parallelTracks: 2 });
+  });
+
+  it('lets the person fine-tune how many songs run at once with a slider', async () => {
+    const track = makeTrack('s1', 'flac', false);
+    const batchFetchLyrics = vi.fn(async () => []);
+    setTestElectronApi(
+      createMockElectronApi({
+        batchFetchLyrics,
+        // A modest computer: the "fast" preset stops well short of the slider's end.
+        getBatchPlan: vi.fn(async () => ({
+          machine: { logicalCores: 2, totalMemoryMb: 8192, freeMemoryMb: 4000 },
+          options: [
+            { id: 'gentle', label: 'Gentle', parallelTracks: 1, description: 'One song.' },
+            { id: 'balanced', label: 'Balanced', parallelTracks: 2, description: 'A couple.' },
+            { id: 'fast', label: 'Fast', parallelTracks: 4, description: 'Several.' },
+          ],
+          maxParallelTracks: 8,
+          recommendedId: 'balanced',
+          reason: 'A middle setting suits it.',
+        })),
+      }),
+    );
+    libraryStore.setState((s) => ({ ...s, tracks: [track] }));
+
+    const user = userEvent.setup();
+    render(<BatchWorkspace />);
+    await user.click(screen.getByTestId('batch-fetch-btn'));
+
+    const slider = (await screen.findByTestId('batch-parallel-slider')) as HTMLInputElement;
+    // It starts on the recommended option and spans 1 to the most the plan allows.
+    expect(slider.value).toBe('2');
+    expect(slider.max).toBe('8');
+    expect(screen.getByTestId('batch-speed-balanced').getAttribute('aria-checked')).toBe('true');
+
+    // An in-between number matches no preset.
+    fireEvent.change(slider, { target: { value: '3' } });
+    expect(screen.getByTestId('batch-parallel-value').textContent).toBe('3');
+    for (const id of ['gentle', 'balanced', 'fast']) {
+      expect(screen.getByTestId(`batch-speed-${id}`).getAttribute('aria-checked')).toBe('false');
+    }
+    expect(screen.queryByTestId('batch-parallel-warning')).toBeNull();
+
+    // Going past the "fast" preset warns; a preset moves the slider back.
+    fireEvent.change(slider, { target: { value: '6' } });
+    expect(screen.getByTestId('batch-parallel-warning')).toBeTruthy();
+    await user.click(screen.getByTestId('batch-speed-fast'));
+    expect(slider.value).toBe('4');
+    expect(screen.queryByTestId('batch-parallel-warning')).toBeNull();
+
+    fireEvent.change(slider, { target: { value: '3' } });
+    await user.click(screen.getByTestId('batch-start-btn'));
+    expect(batchFetchLyrics).toHaveBeenCalledWith(['s1'], { parallelTracks: 3 });
+
+    // The exact number is remembered for next time.
+    cleanup();
+    render(<BatchWorkspace />);
+    await user.click(screen.getByTestId('batch-fetch-btn'));
+    await waitFor(() =>
+      expect((screen.getByTestId('batch-parallel-slider') as HTMLInputElement).value).toBe('3'),
+    );
   });
 
   it('SettingsWorkspace quick access opens a folded section and scrolls to it', async () => {

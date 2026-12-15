@@ -62,6 +62,8 @@ export interface BatchSpeedOption {
 export interface BatchPlan {
   machine: MachineProfile;
   options: BatchSpeedOption[];
+  /** The most songs a batch may work on at once; the slider's upper end. */
+  maxParallelTracks: number;
   recommendedId: string;
   reason: string;
 }
