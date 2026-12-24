@@ -7,3 +7,6 @@ playwright-report/
 *.log
 .DS_Store
 Thumbs.db
+
+# Made by `pnpm import`; package-lock.json stays the tracked lockfile.
+pnpm-lock.yaml

@@ -1,0 +1,3 @@
+# Read by pnpm only; npm ignores this file.
+allowBuilds:
+  esbuild: true
