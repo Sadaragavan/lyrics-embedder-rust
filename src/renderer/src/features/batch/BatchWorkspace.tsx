@@ -338,6 +338,9 @@ export function BatchWorkspace() {
                           : saved.result.errorMessage ?? 'Save error'}
                       </span>
                     )}
+                    {saved?.result.warningMessage && (
+                      <span className="text-[var(--status-warn)]">{saved.result.warningMessage}</span>
+                    )}
                   </div>
                 </div>
               );

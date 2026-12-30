@@ -14,8 +14,8 @@ pub use matching::{
     split_artist_credits, EvaluatedCandidateDraft,
 };
 pub use parser::{
-    attach_line_roles, detect_line_roles, extract_credit_notes, extract_line_roles,
-    format_lrc_timestamp, format_word_timestamp, has_word_timestamps, parse_lyrics,
+    extract_credit_notes, extract_line_roles,
+    format_lrc_timestamp, format_word_timestamp, has_word_timestamps, parse_lyrics, parse_lyrics_with_roles,
     reorder_by_role_priority, serialize_lyrics, strip_word_timestamps,
 };
 pub use ttml::parse_ttml_to_lrc;

@@ -20,7 +20,6 @@ import {
   parseLyrics,
 } from '../../../../shared/lyrics';
 import type { SaveMode, TrackInfo } from '../../../../shared/types';
-import { draftAutosaver } from '../../services/draftAutosaver';
 import { getElectronApi } from '../../services/electronBridge';
 import { useStore } from '../../stores/createStore';
 import {
@@ -75,7 +74,6 @@ export function TrackHeader({ track }: TrackHeaderProps) {
 
   const handleSave = async (mode: SaveMode): Promise<void> => {
     setSaveMenuOpen(false);
-    draftAutosaver.cancelTrack(track.id);
     await saveTrackLyricsSession(track, mode);
   };
 
@@ -89,7 +87,6 @@ export function TrackHeader({ track }: TrackHeaderProps) {
         lineRoles: extractLineRoles(norm),
         pushHistory: true,
       });
-      draftAutosaver.scheduleTrackSave(track.id);
       addToast('success', 'Imported lyrics', res.filePath?.split(/[\\/]/).pop());
     } catch (err) {
       addToast('error', 'Import failed', err instanceof Error ? err.message : String(err));
@@ -120,7 +117,7 @@ export function TrackHeader({ track }: TrackHeaderProps) {
       const updated = await getElectronApi().confirmLayerRoles({
         trackId: track.id,
         rawLyrics: session.rawText,
-        lineRoles: session.lineRoles,
+        lineRoles: session.sourceLineRoles,
       });
       upsertLibraryTrack(updated);
       addToast('success', 'Layer roles confirmed');
@@ -212,7 +209,6 @@ export function TrackHeader({ track }: TrackHeaderProps) {
             type="button"
             onClick={() => {
               normalizeTrackSession(track);
-              draftAutosaver.scheduleTrackSave(track.id);
             }}
             title="Normalize timestamps and line order"
             aria-label="Normalize lyrics"

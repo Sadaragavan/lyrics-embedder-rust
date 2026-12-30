@@ -695,6 +695,8 @@ pub struct LibraryStatePayload {
     pub drafts: std::collections::HashMap<String, DraftEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_roles: Option<std::collections::HashMap<String, Vec<Vec<LyricLayerRole>>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

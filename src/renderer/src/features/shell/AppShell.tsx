@@ -78,7 +78,7 @@ export function AppShell() {
                       {studioMode === 'discover' && <DiscoveryWorkspace track={selectedTrack} />}
                     </div>
 
-                    <AiAssistantDrawer track={selectedTrack} />
+                    <AiAssistantDrawer key={selectedTrack.id} track={selectedTrack} />
                     <TagInspectorDrawer track={selectedTrack} />
                   </div>
                 </>

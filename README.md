@@ -61,26 +61,28 @@ Every save follows the same pipeline: authorize the path, check writability, unl
 ## Requirements
 
 - Windows 10 or 11 with the WebView2 runtime
-- Node.js 20 or newer
+- Node.js 22.13 or newer (use a supported LTS release)
+- pnpm for the Tauri build hooks
 - Rust stable toolchain with the MSVC build tools
 
 ## Getting started
 
 ```bash
-npm install
-npm run tauri dev
+pnpm import
+pnpm install
+pnpm tauri dev
 ```
 
 Build a release binary without bundling:
 
 ```bash
-npm run tauri:build
+pnpm tauri:build
 ```
 
 Build the NSIS installer:
 
 ```bash
-npm run tauri:bundle
+pnpm tauri:bundle
 ```
 
 ## Keyboard shortcuts
@@ -99,12 +101,12 @@ Undo and redo are scoped to the Alignment Workbench while it is open.
 ## Verification
 
 ```bash
-npm run rust:clippy     # cargo clippy --all-targets -- -D warnings
-npm run rust:test       # cargo test
-npm run typecheck       # tsc --noEmit (app + node configs)
-npm run lint            # eslint
-npm test                # vitest run
-npx tauri build --no-bundle -- --offline
+pnpm rust:clippy     # cargo clippy --all-targets -- -D warnings
+pnpm rust:test       # cargo test
+pnpm typecheck       # tsc --noEmit (app + node configs)
+pnpm lint            # eslint
+pnpm test            # vitest run
+pnpm tauri build --no-bundle -- --offline
 ```
 
 The Rust suite runs fully offline using loopback mock servers, closed ports, and temp folders; no test makes a real network call.

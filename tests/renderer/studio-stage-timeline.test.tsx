@@ -131,7 +131,7 @@ describe('M5a Studio: SyncedStage, LookPopover, TimelineGrid, RawLrcEditor, Trac
     const api = createMockElectronApi();
     setTestElectronApi(api);
 
-    const monoRaw = '[00:01.00]<00:01.00>Alpha <00:01.40>beta';
+    const monoRaw = '[ti:Timeline fixture]\n[00:01.00]<00:01.00>Alpha <00:01.40>beta';
     const track: TrackInfo = {
       ...makeMultiLayerTrack(),
       id: 'track-mono',
@@ -152,6 +152,11 @@ describe('M5a Studio: SyncedStage, LookPopover, TimelineGrid, RawLrcEditor, Trac
     const transInput = screen.getByLabelText('translation line 1');
     await user.type(transInput, 'Alfa translation');
     expect(editorStore.getState().sessionsByTrackId[track.id]?.rawText).toContain('Alfa translation');
+    await user.clear(screen.getByLabelText('primary line 1'));
+    expect(ensureTrackEditorSession(track).document.lines[0]).toMatchObject({
+      texts: ['', 'Alfa translation'], roles: ['primary', 'translation'],
+    });
+    expect(ensureTrackEditorSession(track).rawText).toContain('[ti:Timeline fixture]');
 
     // Clicking Align on Translation column header opens Alignment Workbench cleanly.
     await user.click(screen.getByRole('button', { name: 'Align translation' }));

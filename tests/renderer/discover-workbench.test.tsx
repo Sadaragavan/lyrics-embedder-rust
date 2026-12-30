@@ -321,7 +321,7 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
     setActiveDrawer('ai');
 
     const user = userEvent.setup();
-    render(
+    const { rerender } = render(
       <>
         <AiAssistantDrawer track={track} />
         <AlignmentWorkbench track={track} />
@@ -333,11 +333,17 @@ describe('M5b Discover, Alignment Workbench, AI Drawer & Tag Inspector', () => {
       expect(aiTransformLyrics).toHaveBeenCalledTimes(1);
     });
 
-    const openWbBtn = await screen.findByTestId('ai-open-workbench-btn');
-    await user.click(openWbBtn);
+    await screen.findByTestId('ai-open-workbench-btn');
+    const other = { ...track, id: 'different-ai-track' };
+    rerender(<><AiAssistantDrawer track={other} /><AlignmentWorkbench track={other} /></>);
+    expect(screen.queryByTestId('ai-open-workbench-btn')).toBeNull();
+    rerender(<><AiAssistantDrawer track={track} /><AlignmentWorkbench track={track} /></>);
+    await user.click(screen.getByRole('button', { name: 'romanize' }));
+    await user.click(screen.getByTestId('ai-open-workbench-btn'));
 
     expect(await screen.findByTestId('alignment-workbench')).toBeTruthy();
     expect(screen.getByTestId('workbench-apply-button').textContent).toBe('Looks right, apply');
+    expect(editorStore.getState().workbench?.targetRole).toBe('translation');
   });
 
   it('renders neutral skipped chips and descriptive tooltips for 0-hit and network/timeout providers', async () => {

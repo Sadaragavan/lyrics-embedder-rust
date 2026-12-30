@@ -14,6 +14,7 @@ import type {
   TrackInfo,
 } from '../../../shared/types';
 import { getElectronApi } from '../services/electronBridge';
+import { draftAutosaver } from '../services/draftAutosaver';
 import { createStore, useStore } from './createStore';
 import { upsertLibraryTrack } from './libraryStore';
 import { addToast, setActiveDrawer, uiStore } from './uiStore';
@@ -27,9 +28,11 @@ export interface TrackEditorSession {
   trackId: string;
   filePath: string;
   baselineRaw: string;
+  baselineRoles: LyricLayerRole[][];
   rawText: string;
   document: LyricDocument;
   lineRoles: LyricLayerRole[][];
+  sourceLineRoles: LyricLayerRole[][];
   past: EditorSnapshot[];
   future: EditorSnapshot[];
   dirty: boolean;
@@ -52,6 +55,16 @@ export interface EditorState {
 
 const MAX_UNDO_DEPTH = 60;
 
+function sameRoles(a: LyricLayerRole[][], b: LyricLayerRole[][]): boolean {
+  return a.length === b.length && a.every((row, i) =>
+    row.length === b[i]?.length && row.every((role, j) => role === b[i]?.[j]),
+  );
+}
+
+function isDirty(session: Pick<TrackEditorSession, 'rawText' | 'lineRoles' | 'baselineRaw' | 'baselineRoles'>): boolean {
+  return session.rawText !== session.baselineRaw || !sameRoles(session.lineRoles, session.baselineRoles);
+}
+
 export const editorStore = createStore<EditorState>({
   sessionsByTrackId: {},
   draftsByTrackId: {},
@@ -66,18 +79,21 @@ function buildSessionFromRaw(
   explicitRoles?: LyricLayerRole[][],
 ): TrackEditorSession {
   const baseDoc = parseLyrics(rawText);
-  const resolvedRoles = explicitRoles ?? extractLineRoles(baseDoc);
-  const doc = attachLineRoles(baseDoc, resolvedRoles);
+  const doc = explicitRoles ? attachLineRoles(baseDoc, explicitRoles) : baseDoc;
+  const lineRoles = extractLineRoles(doc);
+  const baselineRoles = extractLineRoles(normalizeLyrics(track.activeLyrics));
   return {
     trackId: track.id,
     filePath: track.filePath,
     baselineRaw,
+    baselineRoles,
     rawText,
     document: doc,
-    lineRoles: resolvedRoles,
+    lineRoles,
+    sourceLineRoles: explicitRoles ?? lineRoles,
     past: [],
     future: [],
-    dirty: rawText !== baselineRaw,
+    dirty: isDirty({ rawText, lineRoles, baselineRaw, baselineRoles }),
   };
 }
 
@@ -93,7 +109,7 @@ export function hydrateEditorDrafts(
     const track = trackMap.get(trackId);
     if (!track) continue;
     const baselineRaw = serializeLyrics(track.activeLyrics, { keepWordTimestamps: true });
-    const roles = draftRoles?.[trackId] ?? track.savedLineRoles;
+    const roles = draftRoles?.[trackId] ?? (baselineRaw === draft.rawText ? extractLineRoles(track.activeLyrics) : undefined);
     sessions[trackId] = buildSessionFromRaw(track, draft.rawText, baselineRaw, roles);
   }
 
@@ -114,24 +130,27 @@ export function buildTrackSessionPreview(
   state: EditorState = editorStore.getState(),
 ): TrackEditorSession {
   const baselineRaw = serializeLyrics(track.activeLyrics, { keepWordTimestamps: true });
+  const baselineRoles = extractLineRoles(normalizeLyrics(track.activeLyrics));
   const existing = state.sessionsByTrackId[track.id];
   if (existing) {
-    if (existing.baselineRaw === baselineRaw && existing.filePath === track.filePath) {
+    if (existing.baselineRaw === baselineRaw && existing.filePath === track.filePath
+      && sameRoles(existing.baselineRoles, baselineRoles)) {
       return existing;
     }
     if (!existing.dirty) {
-      return buildSessionFromRaw(track, baselineRaw, baselineRaw, track.savedLineRoles);
+      return buildSessionFromRaw(track, baselineRaw, baselineRaw, baselineRoles);
     }
     return {
       ...existing,
       baselineRaw,
+      baselineRoles,
       filePath: track.filePath,
-      dirty: existing.rawText !== baselineRaw,
+      dirty: isDirty({ ...existing, baselineRaw, baselineRoles }),
     };
   }
   const draft = state.draftsByTrackId[track.id];
   const initialRaw = draft ? draft.rawText : baselineRaw;
-  return buildSessionFromRaw(track, initialRaw, baselineRaw, track.savedLineRoles);
+  return buildSessionFromRaw(track, initialRaw, baselineRaw, initialRaw === baselineRaw ? baselineRoles : undefined);
 }
 
 /** Referentially stable React hook hydrating and reading a track's editor session. */
@@ -178,12 +197,13 @@ export function updateTrackLyrics(
 ): void {
   const current = ensureTrackEditorSession(track);
   const parsed = parseLyrics(nextRaw);
-  const nextRoles = options?.lineRoles ?? extractLineRoles(parsed);
-  const doc = attachLineRoles(parsed, nextRoles);
+  const sourceLineRoles = options?.lineRoles ?? extractLineRoles(parsed);
+  const doc = options?.lineRoles ? attachLineRoles(parsed, sourceLineRoles) : parsed;
+  const nextRoles = extractLineRoles(doc);
   const pushHistory = options?.pushHistory !== false;
 
   const past = pushHistory
-    ? [...current.past.slice(-(MAX_UNDO_DEPTH - 1)), { rawText: current.rawText, lineRoles: current.lineRoles }]
+    ? [...current.past.slice(-(MAX_UNDO_DEPTH - 1)), { rawText: current.rawText, lineRoles: current.sourceLineRoles }]
     : current.past;
 
   const nextSession: TrackEditorSession = {
@@ -191,9 +211,10 @@ export function updateTrackLyrics(
     rawText: nextRaw,
     document: doc,
     lineRoles: nextRoles,
+    sourceLineRoles,
     past,
     future: pushHistory ? [] : current.future,
-    dirty: nextRaw !== current.baselineRaw,
+    dirty: isDirty({ ...current, rawText: nextRaw, lineRoles: nextRoles }),
   };
 
   editorStore.setState((s) => ({
@@ -203,6 +224,7 @@ export function updateTrackLyrics(
       [track.id]: nextSession,
     },
   }));
+  draftAutosaver.scheduleTrackSave(track.id);
 }
 
 export function undoTrackEdit(trackId: string): boolean {
@@ -210,20 +232,23 @@ export function undoTrackEdit(trackId: string): boolean {
   if (!cur || cur.past.length === 0) return false;
   const prevSnap = cur.past[cur.past.length - 1]!;
   const parsed = parseLyrics(prevSnap.rawText);
-  const roles = prevSnap.lineRoles ?? extractLineRoles(parsed);
+  const document = prevSnap.lineRoles ? attachLineRoles(parsed, prevSnap.lineRoles) : parsed;
+  const roles = extractLineRoles(document);
   const nextSession: TrackEditorSession = {
     ...cur,
     rawText: prevSnap.rawText,
-    document: attachLineRoles(parsed, roles),
+    document,
     lineRoles: roles,
+    sourceLineRoles: prevSnap.lineRoles ?? roles,
     past: cur.past.slice(0, -1),
-    future: [{ rawText: cur.rawText, lineRoles: cur.lineRoles }, ...cur.future.slice(0, MAX_UNDO_DEPTH - 1)],
-    dirty: prevSnap.rawText !== cur.baselineRaw,
+    future: [{ rawText: cur.rawText, lineRoles: cur.sourceLineRoles }, ...cur.future.slice(0, MAX_UNDO_DEPTH - 1)],
+    dirty: isDirty({ ...cur, rawText: prevSnap.rawText, lineRoles: roles }),
   };
   editorStore.setState((s) => ({
     ...s,
     sessionsByTrackId: { ...s.sessionsByTrackId, [trackId]: nextSession },
   }));
+  draftAutosaver.scheduleTrackSave(trackId);
   return true;
 }
 
@@ -232,20 +257,23 @@ export function redoTrackEdit(trackId: string): boolean {
   if (!cur || cur.future.length === 0) return false;
   const nextSnap = cur.future[0]!;
   const parsed = parseLyrics(nextSnap.rawText);
-  const roles = nextSnap.lineRoles ?? extractLineRoles(parsed);
+  const document = nextSnap.lineRoles ? attachLineRoles(parsed, nextSnap.lineRoles) : parsed;
+  const roles = extractLineRoles(document);
   const nextSession: TrackEditorSession = {
     ...cur,
     rawText: nextSnap.rawText,
-    document: attachLineRoles(parsed, roles),
+    document,
     lineRoles: roles,
-    past: [...cur.past.slice(-(MAX_UNDO_DEPTH - 1)), { rawText: cur.rawText, lineRoles: cur.lineRoles }],
+    sourceLineRoles: nextSnap.lineRoles ?? roles,
+    past: [...cur.past.slice(-(MAX_UNDO_DEPTH - 1)), { rawText: cur.rawText, lineRoles: cur.sourceLineRoles }],
     future: cur.future.slice(1),
-    dirty: nextSnap.rawText !== cur.baselineRaw,
+    dirty: isDirty({ ...cur, rawText: nextSnap.rawText, lineRoles: roles }),
   };
   editorStore.setState((s) => ({
     ...s,
     sessionsByTrackId: { ...s.sessionsByTrackId, [trackId]: nextSession },
   }));
+  draftAutosaver.scheduleTrackSave(trackId);
   return true;
 }
 
@@ -262,7 +290,7 @@ export function normalizeTrackSession(track: TrackInfo): void {
 
 export async function revertTrackDraft(track: TrackInfo): Promise<void> {
   const baselineRaw = serializeLyrics(track.activeLyrics, { keepWordTimestamps: true });
-  const baseSession = buildSessionFromRaw(track, baselineRaw, baselineRaw, track.savedLineRoles);
+  const baseSession = buildSessionFromRaw(track, baselineRaw, baselineRaw, extractLineRoles(normalizeLyrics(track.activeLyrics)));
   editorStore.setState((s) => {
     const nextDrafts = { ...s.draftsByTrackId };
     delete nextDrafts[track.id];
@@ -272,16 +300,19 @@ export async function revertTrackDraft(track: TrackInfo): Promise<void> {
       sessionsByTrackId: { ...s.sessionsByTrackId, [track.id]: baseSession },
     };
   });
-  await getElectronApi().deleteDraft(track.id);
+  await draftAutosaver.flushTrack(track.id);
 }
 
 export async function saveTrackLyricsSession(
   track: TrackInfo,
   mode?: SaveMode,
 ): Promise<boolean> {
+  if (editorStore.getState().savingTrackId !== null) return false;
   const session = ensureTrackEditorSession(track);
+  let preserveCleanDraft = false;
   editorStore.setState((s) => ({ ...s, savingTrackId: track.id }));
   try {
+    await draftAutosaver.flushTrack(track.id);
     const settings = uiStore.getState().settings;
     const outcome = await getElectronApi().saveTrackLyrics({
       filePath: track.filePath,
@@ -289,36 +320,39 @@ export async function saveTrackLyricsSession(
       mode: mode ?? settings.saveMode,
       removeExtraLyricTags: settings.removeExtraLyricTags,
       createBackup: settings.createBackupOnWrite,
-      lineRoles: session.lineRoles,
+      lineRoles: session.sourceLineRoles,
     });
 
     if (!outcome.result.ok) {
       addToast('error', 'Save failed', outcome.result.errorMessage ?? 'Unable to save lyrics.');
       return false;
     }
+    preserveCleanDraft = Boolean(outcome.result.warningMessage);
 
-    if (outcome.updatedTrack) {
-      upsertLibraryTrack(outcome.updatedTrack);
-    }
-
-    const refreshedTrack = outcome.updatedTrack ?? track;
+    const refreshedTrack = outcome.updatedTrack ?? { ...track, activeLyrics: session.document };
     const verifiedRaw = serializeLyrics(refreshedTrack.activeLyrics, { keepWordTimestamps: true });
     const cleanSession = buildSessionFromRaw(
       refreshedTrack,
       verifiedRaw,
       verifiedRaw,
-      refreshedTrack.savedLineRoles,
+      extractLineRoles(normalizeLyrics(refreshedTrack.activeLyrics)),
     );
 
     editorStore.setState((s) => {
-      const nextDrafts = { ...s.draftsByTrackId };
-      delete nextDrafts[track.id];
+      const current = s.sessionsByTrackId[track.id] ?? session;
+      const submittedIsActive = verifiedRaw === serializeLyrics(session.document, { keepWordTimestamps: true })
+        && sameRoles(cleanSession.lineRoles, extractLineRoles(normalizeLyrics(session.document)));
+      const next = current === session && submittedIsActive
+        ? cleanSession
+        : { ...current, baselineRaw: verifiedRaw, baselineRoles: cleanSession.baselineRoles };
       return {
         ...s,
-        draftsByTrackId: nextDrafts,
-        sessionsByTrackId: { ...s.sessionsByTrackId, [track.id]: cleanSession },
+        sessionsByTrackId: { ...s.sessionsByTrackId, [track.id]: {
+          ...next, past: current.past, future: current.future, dirty: isDirty(next),
+        } },
       };
     });
+    upsertLibraryTrack(refreshedTrack);
 
     if (outcome.result.warningMessage) {
       addToast('warning', 'Saved with warning', outcome.result.warningMessage);
@@ -334,6 +368,11 @@ export async function saveTrackLyricsSession(
       ...s,
       savingTrackId: s.savingTrackId === track.id ? null : s.savingTrackId,
     }));
+    if (!preserveCleanDraft || editorStore.getState().sessionsByTrackId[track.id]?.dirty) {
+      await draftAutosaver.flushTrack(track.id);
+    } else {
+      draftAutosaver.cancelTrack(track.id);
+    }
   }
 }
 

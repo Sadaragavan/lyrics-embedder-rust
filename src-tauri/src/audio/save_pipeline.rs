@@ -1,14 +1,16 @@
-use std::fs::{self, FileTimes};
+use std::fs::{self, FileTimes, OpenOptions};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::lyrics::{detect_line_roles, parse_lyrics};
+use crate::lyrics::{extract_line_roles, parser::parse_lyrics_in_source_order};
 use crate::persistence::{atomic_fs::atomic_write_bytes, DraftsStore, LayerRecordStore};
 use crate::types::{AppSettings, AudioFormat, LyricLayerRole, LyricType, SaveMode, SaveResult};
 
-use super::path_auth::{authorize_audio_path, derive_sidecar_lrc_path, detect_audio_format, is_file_writable};
+use super::path_auth::{
+    authorize_audio_path, derive_sidecar_lrc_path, detect_audio_format, is_file_writable,
+};
 use super::taglib_handler::{verify_written_audio_lyrics, write_audio_lyrics_to_file};
 
 pub type UnloadForSaveFn =
@@ -22,24 +24,36 @@ pub struct SavePipelineInput {
     pub remove_extra_lyric_tags: bool,
     pub create_backup: bool,
     pub line_roles: Option<Vec<Vec<LyricLayerRole>>>,
+    pub preserve_draft: bool,
 }
 
 fn create_non_clobbering_backup(src: &Path) -> std::io::Result<String> {
-    let base_bak = PathBuf::from(format!("{}.bak", src.display()));
-    let dest = if !base_bak.exists() {
-        base_bak
-    } else {
-        let mut idx = 1usize;
-        loop {
-            let candidate = PathBuf::from(format!("{}.bak.{idx}", src.display()));
-            if !candidate.exists() {
-                break candidate;
+    let mut source = fs::File::open(src)?;
+    let mut name = src.as_os_str().to_os_string();
+    name.push(".bak");
+    let base = PathBuf::from(name);
+    let mut path = base.clone();
+    let mut index = 1;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut backup) => {
+                let wrote = std::io::copy(&mut source, &mut backup).and_then(|_| backup.sync_all());
+                drop(backup);
+                if let Err(err) = wrote {
+                    let _ = fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok(path.to_string_lossy().into_owned());
             }
-            idx += 1;
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut name = base.as_os_str().to_os_string();
+                name.push(format!(".{index}"));
+                path = PathBuf::from(name);
+                index += 1;
+            }
+            Err(err) => return Err(err),
         }
-    };
-    fs::copy(src, &dest)?;
-    Ok(dest.to_string_lossy().to_string())
+    }
 }
 
 pub async fn run_save_pipeline(
@@ -88,16 +102,26 @@ pub async fn run_save_pipeline(
     }
 
     let sidecar_path = derive_sidecar_lrc_path(&auth_path);
-    if want_sidecar && sidecar_path.exists() && !is_file_writable(&sidecar_path) {
-        return fail("Existing .lrc sidecar file is read-only.".to_string());
+    if want_sidecar {
+        match fs::symlink_metadata(&sidecar_path) {
+            Ok(meta) if !meta.is_file() || !is_file_writable(&sidecar_path) => {
+                return fail("Existing .lrc sidecar is not a writable regular file.".to_string());
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return fail(format!("Unable to inspect .lrc sidecar: {err}"));
+            }
+            _ => {}
+        }
     }
 
-    // 1. Signal UI player to release file handles before writing
+    // Signal the player to release file handles before writing.
     unload_for_save(&input.file_path).await;
 
     let mut backup_path: Option<String> = None;
     let mut wrote_embedded = false;
     let mut wrote_sidecar = false;
+    let mut warnings = Vec::new();
+    let should_backup = input.create_backup || settings.create_backup_on_write;
 
     if want_embedded {
         let Ok(meta) = fs::metadata(&auth_path) else {
@@ -106,25 +130,25 @@ pub async fn run_save_pipeline(
         let atime = meta.accessed().ok();
         let mtime = meta.modified().ok();
 
-        let ext = auth_path.extension().and_then(|e| e.to_str()).unwrap_or("tmp");
+        let ext = auth_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("tmp");
         let stem = auth_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("audio");
-        let temp_path = auth_path.with_file_name(format!(
-            ".{stem}.{}.tmp.{ext}",
-            uuid::Uuid::new_v4()
-        ));
+        let temp_path =
+            auth_path.with_file_name(format!(".{stem}.{}.tmp.{ext}", uuid::Uuid::new_v4()));
 
         if let Err(e) = fs::copy(&auth_path, &temp_path) {
+            let _ = fs::remove_file(&temp_path);
             return fail(format!("Failed copying audio to temp file: {e}"));
         }
 
-        if let Err(e) = write_audio_lyrics_to_file(
-            &temp_path,
-            &input.raw_lyrics,
-            input.remove_extra_lyric_tags,
-        ) {
+        if let Err(e) =
+            write_audio_lyrics_to_file(&temp_path, &input.raw_lyrics, input.remove_extra_lyric_tags)
+        {
             let _ = fs::remove_file(&temp_path);
             return fail(format!("Failed writing audio lyric tags: {e}"));
         }
@@ -137,7 +161,9 @@ pub async fn run_save_pipeline(
             Ok(true) => {}
             Ok(false) => {
                 let _ = fs::remove_file(&temp_path);
-                return fail("Tag verification mismatch after writing temp audio file.".to_string());
+                return fail(
+                    "Tag verification mismatch after writing temp audio file.".to_string(),
+                );
             }
             Err(e) => {
                 let _ = fs::remove_file(&temp_path);
@@ -145,7 +171,12 @@ pub async fn run_save_pipeline(
             }
         }
 
-        if input.create_backup || settings.create_backup_on_write {
+        if let Err(err) = OpenOptions::new().write(true).open(&temp_path).and_then(|file| file.sync_all()) {
+            let _ = fs::remove_file(&temp_path);
+            return fail(format!("Failed syncing verified temporary audio: {err}"));
+        }
+
+        if should_backup {
             match create_non_clobbering_backup(&auth_path) {
                 Ok(b) => backup_path = Some(b),
                 Err(e) => {
@@ -173,28 +204,58 @@ pub async fn run_save_pipeline(
     }
 
     if want_sidecar {
-        if (input.create_backup || settings.create_backup_on_write) && sidecar_path.exists() {
-            if let Ok(sbak) = create_non_clobbering_backup(&sidecar_path) {
-                if backup_path.is_none() {
-                    backup_path = Some(sbak);
-                }
+        let sidecar_write = (|| -> std::io::Result<()> {
+            if should_backup && sidecar_path.exists() {
+                let backup = create_non_clobbering_backup(&sidecar_path)?;
+                backup_path.get_or_insert(backup);
+            }
+            atomic_write_bytes(&sidecar_path, input.raw_lyrics.as_bytes())
+        })();
+        match sidecar_write {
+            Ok(()) => wrote_sidecar = true,
+            Err(err) => {
+                let mut result = fail(format!("Failed writing UTF-8 .lrc sidecar: {err}"));
+                result.wrote_embedded = wrote_embedded;
+                result.backup_path = backup_path;
+                return result;
             }
         }
-        if let Err(e) = atomic_write_bytes(&sidecar_path, input.raw_lyrics.as_bytes()) {
-            return fail(format!("Failed writing UTF-8 .lrc sidecar: {e}"));
-        }
-        wrote_sidecar = true;
     }
 
-    let doc = parse_lyrics(&input.raw_lyrics);
-    let roles = input.line_roles.unwrap_or_else(|| {
-        doc.lines
-            .iter()
-            .map(|l| l.roles.clone().unwrap_or_else(|| detect_line_roles(&l.texts)))
-            .collect()
-    });
-    let _ = drafts_store.delete_draft(&input.track_id);
-    let _ = layer_records.save_record(&auth_path.to_string_lossy(), &input.raw_lyrics, roles);
+    let doc = parse_lyrics_in_source_order(
+        &input.raw_lyrics,
+        input.line_roles.as_deref().unwrap_or_default(),
+    );
+    if format == AudioFormat::Wav && input.mode != SaveMode::Sidecar {
+        warnings.push("WAV saved as UTF-8 .lrc sidecar for Poweramp compatibility.");
+    }
+    // Keep a recoverable draft if the encrypted layer record could not be committed.
+    if layer_records
+        .save_record(
+            &auth_path.to_string_lossy(),
+            &input.raw_lyrics,
+            extract_line_roles(&doc),
+        )
+        .is_err()
+    {
+        warnings.push("Lyrics were written, but layer roles could not be saved.");
+    } else if input.preserve_draft {
+        if drafts_store
+            .load()
+            .is_ok_and(|drafts| drafts.contains_key(&input.track_id))
+        {
+            warnings.push("An existing editor draft was kept.");
+        }
+    } else if drafts_store
+        .delete_saved_draft(
+            &input.track_id,
+            &input.raw_lyrics,
+            input.line_roles.as_deref(),
+        )
+        .is_err()
+    {
+        warnings.push("The saved draft could not be cleared.");
+    }
 
     SaveResult {
         ok: true,
@@ -209,10 +270,6 @@ pub async fn run_save_pipeline(
         verified_type: doc.lyric_type,
         error_message: None,
         backup_path,
-        warning_message: if format == AudioFormat::Wav && input.mode != SaveMode::Sidecar {
-            Some("WAV saved as UTF-8 .lrc sidecar for Poweramp compatibility.".to_string())
-        } else {
-            None
-        },
+        warning_message: (!warnings.is_empty()).then(|| warnings.join(" ")),
     }
 }

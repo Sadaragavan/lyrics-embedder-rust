@@ -1,4 +1,6 @@
-use anyhow::{anyhow, Result};
+#[cfg(target_os = "windows")]
+use anyhow::anyhow;
+use anyhow::Result;
 
 pub trait DpapiAdapter: Send + Sync {
     fn protect(&self, plain: &[u8]) -> Result<Vec<u8>>;
@@ -96,11 +98,11 @@ impl DpapiAdapter for SystemDpapiAdapter {
 
 #[cfg(not(target_os = "windows"))]
 impl DpapiAdapter for SystemDpapiAdapter {
-    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>> {
-        Ok(plain.to_vec())
+    fn protect(&self, _plain: &[u8]) -> Result<Vec<u8>> {
+        anyhow::bail!("Windows DPAPI is unavailable on this platform.")
     }
 
-    fn unprotect(&self, encrypted: &[u8]) -> Result<Vec<u8>> {
-        Ok(encrypted.to_vec())
+    fn unprotect(&self, _encrypted: &[u8]) -> Result<Vec<u8>> {
+        anyhow::bail!("Windows DPAPI is unavailable on this platform.")
     }
 }

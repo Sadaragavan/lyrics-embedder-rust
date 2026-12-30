@@ -34,7 +34,6 @@ import {
   serializeLyrics,
 } from '../../../../shared/lyrics';
 import type { TrackInfo } from '../../../../shared/types';
-import { draftAutosaver } from '../../services/draftAutosaver';
 import { useStore } from '../../stores/createStore';
 import {
   closeAlignmentWorkbench,
@@ -187,7 +186,6 @@ export function AlignmentWorkbench({ track }: AlignmentWorkbenchProps) {
       lineRoles: nextRoles,
       pushHistory: true,
     });
-    draftAutosaver.scheduleTrackSave(track.id);
     closeAlignmentWorkbench();
     setStudioMode('timeline');
     addToast('success', `Applied ${workbench.targetRole} layer`, workbench.incomingLabel);

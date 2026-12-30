@@ -1,17 +1,17 @@
 import { useMemo, useState } from 'react';
 import { ArrowLeftRight, Crosshair, Layers, Plus, Sparkles, Trash2 } from 'lucide-react';
 import {
-  attachLineRoles,
   CANONICAL_ROLE_ORDER,
   formatLrcTimestamp,
+  extractLineRoles,
   getEffectiveLineRoles,
+  normalizeLyrics,
   reorderByRolePriority,
   serializeLyrics,
   shiftLyrics,
 } from '../../../../shared/lyrics';
 import type { LyricLayerRole, LyricLine, TrackInfo } from '../../../../shared/types';
 import { audioEngine } from '../../services/audioEngine';
-import { draftAutosaver } from '../../services/draftAutosaver';
 import { useStore } from '../../stores/createStore';
 import {
   openAlignmentWorkbench,
@@ -76,27 +76,6 @@ function buildColumnRawLrc(
  * Multi-layer DAW-style timeline grid supporting row timing, + Translation / + Romanization columns,
  * Swap/Remove column actions, and column header "Align" trigger for the Alignment Workbench.
  */
-function serializeRawLinesPreservingSpaces(lines: readonly LyricLine[]): string {
-  const out: string[] = [];
-  for (const line of lines) {
-    if (line.timeMs === null) {
-      for (const text of line.texts) {
-        out.push(text);
-      }
-      continue;
-    }
-    const prefix = formatLrcTimestamp(line.timeMs);
-    if (line.texts.length === 0) {
-      out.push(prefix);
-      continue;
-    }
-    for (const text of line.texts) {
-      out.push(`${prefix}${text}`);
-    }
-  }
-  return out.join('\n');
-}
-
 export function TimelineGrid({ track }: TimelineGridProps) {
   const session = useTrackEditorSession(track);
   const keepWords = useStore(uiStore, (s) => s.settings.keepWordTimestamps);
@@ -117,19 +96,14 @@ export function TimelineGrid({ track }: TimelineGridProps) {
     nextLines: LyricLine[],
     nextRolesMatrix: LyricLayerRole[][],
   ): void => {
-    const doc = attachLineRoles(
-      {
-        ...session.document,
-        lines: nextLines,
-      },
-      nextRolesMatrix,
-    );
-    const serialized = serializeRawLinesPreservingSpaces(doc.lines);
-    updateTrackLyrics(track, serialized, {
-      lineRoles: nextRolesMatrix,
+    const doc = normalizeLyrics({
+      ...session.document,
+      lines: nextLines.map((line, index) => ({ ...line, roles: nextRolesMatrix[index] })),
+    });
+    updateTrackLyrics(track, serializeLyrics(doc), {
+      lineRoles: extractLineRoles(doc),
       pushHistory: true,
     });
-    draftAutosaver.scheduleTrackSave(track.id);
   };
 
   const activeRowIndex = useMemo(() => {
@@ -148,7 +122,6 @@ export function TimelineGrid({ track }: TimelineGridProps) {
       lineRoles: shifted.lines.map((l) => getEffectiveLineRoles(l)),
       pushHistory: true,
     });
-    draftAutosaver.scheduleTrackSave(track.id);
   };
 
   const handleAddColumn = (role: 'translation' | 'romanization'): void => {

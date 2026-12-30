@@ -47,9 +47,15 @@ pub fn decode_kugou_krc_bytes(raw: &[u8]) -> anyhow::Result<String> {
         .enumerate()
         .map(|(i, b)| b ^ KRC_XOR_KEY[i & 15])
         .collect();
-    let mut decoder = ZlibDecoder::new(xored.as_slice());
+    inflate_lyrics(&xored)
+}
+
+fn inflate_lyrics(compressed: &[u8]) -> anyhow::Result<String> {
+    const MAX_LYRIC_BYTES: usize = 2 * 1024 * 1024;
+    let mut decoder = ZlibDecoder::new(compressed).take((MAX_LYRIC_BYTES + 1) as u64);
     let mut out = String::new();
     decoder.read_to_string(&mut out)?;
+    anyhow::ensure!(out.len() <= MAX_LYRIC_BYTES, "Decompressed lyrics exceeded the 2 MiB limit.");
     Ok(out)
 }
 
@@ -235,8 +241,5 @@ pub fn decode_qqmusic_qrc_hex(hex_str: &str) -> anyhow::Result<String> {
         plain.extend_from_slice(&b3);
     }
 
-    let mut dec = ZlibDecoder::new(plain.as_slice());
-    let mut out = String::new();
-    dec.read_to_string(&mut out)?;
-    Ok(out)
+    inflate_lyrics(&plain)
 }
