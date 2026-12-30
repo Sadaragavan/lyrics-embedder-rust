@@ -105,12 +105,14 @@ impl LayerRecordStore {
         };
 
         let key = Self::normalize_key(file_path);
-        let legacy_key = format!(r"\\?\{key}");
-        let Some(entry) = map
+        #[cfg(target_os = "windows")]
+        let entry = map
             .records
             .get(&key)
-            .or_else(|| map.records.get(&legacy_key))
-        else {
+            .or_else(|| map.records.get(&format!(r"\\?\{key}")));
+        #[cfg(not(target_os = "windows"))]
+        let entry = map.records.get(&key);
+        let Some(entry) = entry else {
             return if is_multi_layer {
                 (None, LayerRoleResolutionStatus::Unconfirmed)
             } else {

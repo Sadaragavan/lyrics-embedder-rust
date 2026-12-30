@@ -47,7 +47,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn initialize(user_data_dir: PathBuf) -> Self {
-        Self::initialize_with_dpapi(user_data_dir, Arc::new(SystemDpapiAdapter))
+        let dpapi = Arc::new(SystemDpapiAdapter::new(&user_data_dir));
+        Self::initialize_with_dpapi(user_data_dir, dpapi)
     }
 
     pub(crate) fn initialize_with_dpapi(user_data_dir: PathBuf, dpapi: Arc<dyn DpapiAdapter>) -> Self {

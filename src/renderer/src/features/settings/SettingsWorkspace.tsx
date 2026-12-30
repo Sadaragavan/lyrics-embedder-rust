@@ -271,7 +271,7 @@ export function SettingsWorkspace() {
               >
                 <option value="dark">Graphite Dark</option>
                 <option value="light">Light</option>
-                <option value="system">Match Windows System</option>
+                <option value="system">Match System</option>
               </select>
             </label>
 

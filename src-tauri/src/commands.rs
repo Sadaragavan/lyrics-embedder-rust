@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::audio::path_auth::{compute_track_id, deduplicate_folders};
+use crate::audio::path_auth::{
+    compute_track_id, deduplicate_folders, normalize_path_for_compare,
+};
 use crate::audio::save_pipeline::{run_save_pipeline, SavePipelineInput, UnloadForSaveFn};
 use crate::auth::musixmatch_auth::{
     clear_musixmatch_webview_profile, fetch_and_save_musixmatch_token,
@@ -251,14 +253,14 @@ pub async fn remove_folder(
     state: State<'_, Arc<AppState>>,
     folder_path: String,
 ) -> Result<crate::types::LibraryScanPayload, String> {
-    let target = folder_path.replace('/', "\\").to_ascii_lowercase();
+    let target = normalize_path_for_compare(Path::new(&folder_path));
     let (cur_folders, cur_tracks) = {
         let g = state.library.read().map_err(|_| "Lock error".to_string())?;
         (g.folders.clone(), g.tracks.clone())
     };
     let next_folders: Vec<String> = cur_folders
         .into_iter()
-        .filter(|f| f.replace('/', "\\").to_ascii_lowercase() != target)
+        .filter(|f| normalize_path_for_compare(Path::new(f)) != target)
         .collect();
     let (tracks, stats) = scan_library_folders(&next_folders, &cur_tracks, &state.layer_records, false);
     state

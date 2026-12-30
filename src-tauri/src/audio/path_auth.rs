@@ -16,10 +16,22 @@ pub fn is_temp_artifact_name(file_name: &str) -> bool {
         || lower.ends_with(".crdownload")
 }
 
+#[cfg(target_os = "windows")]
 pub fn normalize_path_for_compare(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
     stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn normalize_path_for_compare(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && s.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn compute_track_id(file_path: &Path) -> String {

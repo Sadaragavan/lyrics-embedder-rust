@@ -1,7 +1,7 @@
 {
   "name": "lyrics-embedder-4",
   "version": "0.1.0",
-  "description": "Windows Tauri v2 + Rust studio for searching, editing, and embedding multi-layer synced and word-by-word LRC lyrics",
+  "description": "Cross-platform Tauri v2 + Rust studio for searching, editing, and embedding multi-layer synced and word-by-word LRC lyrics",
   "author": "Lyrics Embedder 4",
   "license": "MIT",
   "private": true,

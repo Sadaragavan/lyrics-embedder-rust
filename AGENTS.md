@@ -1,6 +1,6 @@
 # Agent Rules — Lyrics Embedder 4 (Rust + Tauri v2)
 
-Tauri v2 + Rust + React 19 + TypeScript + Tailwind CSS v4 Windows desktop application that scans local music, searches synced and word-by-word lyrics across multiple sources, signs in cleanly to YouTube Music via Microsoft Edge WebView2, edits multi-layer lyrics during playback, and embeds Poweramp-compatible lyrics tags (`lofty`) or UTF-8 `.lrc` sidecars.
+Tauri v2 + Rust + React 19 + TypeScript + Tailwind CSS v4 cross-platform desktop application (Windows, macOS, Linux) that scans local music, searches synced and word-by-word lyrics across multiple sources, signs in cleanly to YouTube Music via the native system webview, edits multi-layer lyrics during playback, and embeds Poweramp-compatible lyrics tags (`lofty`) or UTF-8 `.lrc` sidecars.
 
 ## Git
 
@@ -10,10 +10,10 @@ Tauri v2 + Rust + React 19 + TypeScript + Tailwind CSS v4 Windows desktop applic
 ## Security
 
 - Never print, log, or commit API keys, tokens, or cookies.
-- Secrets and layer-role metadata stay in the Rust backend encrypted with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`), and plaintext secrets never reach the React webview.
+- Secrets and layer-role metadata stay in the Rust backend encrypted at rest (Windows DPAPI via `CryptProtectData` / `CryptUnprotectData`; AES-256-GCM with a per-user key file on macOS/Linux), and plaintext secrets never reach the React webview.
 - Validate all Tauri command inputs and authorize every audio file path cleanly against user-added folders (`canonicalize` containment, extension allowlist, temp-pattern rejection).
 - Keep strict Tauri v2 capability ACLs (`src-tauri/capabilities/default.json`) and hardened CSP (`src-tauri/tauri.conf.json`).
-- YouTube Music Sign-In uses a native Tauri v2 `WebviewWindowBuilder` window on Edge WebView2 (`accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F`) with no remote debugging port and no Google security-check bypasses.
+- YouTube Music Sign-In uses a native Tauri v2 `WebviewWindowBuilder` window on the platform webview (Edge WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux) for `accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F` with an isolated profile, no remote debugging port, and no Google security-check bypasses.
 
 ## Testing & Code Hygiene
 
@@ -39,4 +39,4 @@ Tauri v2 + Rust + React 19 + TypeScript + Tailwind CSS v4 Windows desktop applic
 ## Reference Repository Rules
 
 - Reference repositories (`limusic`, `ytm-rs`, `SongLyrics/*`) are strictly read-only. Never edit, build, run, or commit inside them.
-- Learn protocols, wire formats, and Windows WebView2 behavior cleanly without copying code, comments, or names.
+- Learn protocols, wire formats, and platform webview behavior cleanly without copying code, comments, or names.

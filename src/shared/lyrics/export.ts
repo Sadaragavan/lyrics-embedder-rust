@@ -147,7 +147,7 @@ export function exportLyrics(
   return body.length > 0 ? `WEBVTT\n\n${body}` : 'WEBVTT\n';
 }
 
-/** Sanitizes a string for safe Windows filename usage, stripping control chars and reserved names. */
+/** Sanitizes a string for filesystem-safe filenames across platforms, including Windows reserved names. */
 export function sanitizeExportFileName(rawName: string): string {
   let cleaned = '';
   for (let i = 0; i < rawName.length; i += 1) {
@@ -175,7 +175,7 @@ export function sanitizeExportFileName(rawName: string): string {
   return cleaned;
 }
 
-/** Builds a Windows-safe filename for exporting track lyrics. */
+/** Builds a cross-platform-safe filename for exporting track lyrics. */
 export function buildExportFileName(
   artist: string,
   title: string,

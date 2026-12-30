@@ -9,7 +9,9 @@ use std::sync::Arc;
 use base64::Engine as _;
 
 use crate::audio::media_protocol::handle_media_request;
-use crate::audio::path_auth::{authorize_audio_path, is_temp_artifact_name};
+use crate::audio::path_auth::{
+    authorize_audio_path, is_temp_artifact_name, normalize_path_for_compare,
+};
 use crate::audio::save_pipeline::{run_save_pipeline, SavePipelineInput, UnloadForSaveFn};
 use crate::audio::taglib_handler::{
     read_audio_tags, verify_written_audio_lyrics, write_audio_lyrics_to_file,
@@ -22,7 +24,9 @@ use crate::auth::musixmatch_auth::{
 use crate::auth::netease_webview::{
     extract_netease_music_u_cookie, normalize_netease_music_u,
 };
-use crate::auth::webview_session::{should_allow_popup_url, CookiePair};
+use crate::auth::webview_session::{
+    parse_macos_major_version, profile_identifier, should_allow_popup_url, CookiePair,
+};
 use crate::auth::ytmusic_webview::extract_authenticated_ytm_cookie_header;
 use crate::library::scanner::scan_library_folders;
 use crate::logging::{sanitize_log_message, write_log_line_to_paths};
@@ -410,7 +414,7 @@ impl DpapiAdapter for TestDpapi {
 
 fn test_dpapi() -> Arc<dyn DpapiAdapter> {
     #[cfg(target_os = "windows")]
-    return Arc::new(SystemDpapiAdapter);
+    return Arc::new(SystemDpapiAdapter::new(Path::new("")));
     #[cfg(not(target_os = "windows"))]
     return Arc::new(TestDpapi);
 }
@@ -418,11 +422,29 @@ fn test_dpapi() -> Arc<dyn DpapiAdapter> {
 #[test]
 fn test_dpapi_secrets_and_removed_stores() {
     let dir = make_temp_dir("le4-stores");
+    let system = SystemDpapiAdapter::new(&dir);
+    let enc = system.protect(b"super-secret-value").unwrap();
+    assert_ne!(enc, b"super-secret-value");
+    assert_eq!(system.unprotect(&enc).unwrap(), b"super-secret-value");
     #[cfg(not(target_os = "windows"))]
     {
-        assert!(SystemDpapiAdapter.protect(b"secret").is_err());
-        assert!(SystemDpapiAdapter.unprotect(b"secret").is_err());
+        let enc2 = system.protect(b"super-secret-value").unwrap();
+        assert_ne!(enc, enc2, "AEAD encryption must use fresh nonces");
+        assert!(system.unprotect(b"not-encrypted").is_err());
+        let mut tampered = enc.clone();
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0xff;
+        }
+        assert!(system.unprotect(&tampered).is_err());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key_path = dir.join("local-encryption.key");
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     let dpapi = test_dpapi();
     let enc = dpapi.protect(b"super-secret-value").unwrap();
     assert_ne!(enc, b"super-secret-value");
@@ -470,6 +492,97 @@ fn test_dpapi_secrets_and_removed_stores() {
     assert!(validate_ai_base_url("http://127.0.0.1:11434/v1").is_some());
     assert!(validate_ai_base_url("http://example.com/v1").is_none());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_path_normalization_is_platform_aware() {
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(
+            normalize_path_for_compare(Path::new(r"\\?\C:\Music\Song.flac")),
+            r"c:\music\song.flac"
+        );
+        assert_eq!(
+            normalize_path_for_compare(Path::new("C:/Music/Song.flac/")),
+            r"c:\music\song.flac"
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use crate::audio::path_auth::{compute_track_id, deduplicate_folders};
+
+        assert_eq!(
+            normalize_path_for_compare(Path::new("/Music/Artist/Song.flac")),
+            "/Music/Artist/Song.flac"
+        );
+        assert_eq!(normalize_path_for_compare(Path::new("/Music/")), "/Music");
+        assert_eq!(normalize_path_for_compare(Path::new("/")), "/");
+        assert_ne!(
+            normalize_path_for_compare(Path::new("/Music/Song.flac")),
+            normalize_path_for_compare(Path::new("/music/song.flac"))
+        );
+        assert_ne!(
+            compute_track_id(Path::new("/Music/Song.flac")),
+            compute_track_id(Path::new("/music/song.flac"))
+        );
+        assert_eq!(
+            deduplicate_folders(vec![
+                "/Music".to_string(),
+                "/music".to_string(),
+                "/Music/".to_string()
+            ]),
+            vec!["/Music".to_string(), "/music".to_string()]
+        );
+
+        let dir = make_temp_dir("le4-layer-case");
+        let layers = LayerRecordStore::new(&dir, test_dpapi());
+        let raw = "[00:01.00]Primary\n[00:01.00]Translation";
+        let roles = vec![vec![LyricLayerRole::Primary, LyricLayerRole::Translation]];
+        layers
+            .save_record("/Music/Song.flac", raw, roles.clone())
+            .unwrap();
+        let doc = parse_lyrics(raw);
+        let (resolved, status) = layers.resolve_for_track("/Music/Song.flac", raw, &doc);
+        assert_eq!(resolved, Some(roles));
+        assert_eq!(status, crate::types::LayerRoleResolutionStatus::Ok);
+        let (missing, _) = layers.resolve_for_track("/music/song.flac", raw, &doc);
+        assert_eq!(missing, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn test_webview_profile_identifiers_are_stable_and_distinct() {
+    let first = profile_identifier("ytm-webview");
+    let again = profile_identifier("ytm-webview");
+    let other = profile_identifier("mxm-webview");
+    assert_eq!(first, again);
+    assert_ne!(first, other);
+    assert!(first.iter().any(|&byte| byte != 0));
+    assert_eq!(parse_macos_major_version("14.5\n"), Some(14));
+    assert_eq!(parse_macos_major_version("15"), Some(15));
+    assert_eq!(parse_macos_major_version(""), None);
+    assert_eq!(parse_macos_major_version("unknown"), None);
+}
+
+#[test]
+fn test_app_state_initialize_uses_working_system_protector() {
+    let dir = make_temp_dir("le4-system-state");
+    let state = AppState::initialize(dir.clone());
+    state
+        .secrets_store
+        .set_secret(SecretKeyName::BoiduApiKey, "system-secret-123")
+        .unwrap();
+    let reopened = AppState::initialize(dir.clone());
+    assert_eq!(
+        reopened.secrets_store.get_resolved().boidu_api_key.as_deref(),
+        Some("system-secret-123")
+    );
+    let encrypted = fs::read(dir.join("secrets.enc.bin")).unwrap();
+    assert!(!encrypted
+        .windows(b"system-secret-123".len())
+        .any(|window| window == b"system-secret-123"));
     let _ = fs::remove_dir_all(&dir);
 }
 

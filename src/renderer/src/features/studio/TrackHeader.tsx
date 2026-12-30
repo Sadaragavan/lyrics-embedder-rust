@@ -188,7 +188,7 @@ export function TrackHeader({ track }: TrackHeaderProps) {
             type="button"
             onClick={() => undoTrackEdit(track.id)}
             disabled={session.past.length === 0}
-            title="Undo (Ctrl+Z)"
+            title="Undo (Ctrl/⌘+Z)"
             aria-label="Undo"
             className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
           >
@@ -198,7 +198,7 @@ export function TrackHeader({ track }: TrackHeaderProps) {
             type="button"
             onClick={() => redoTrackEdit(track.id)}
             disabled={session.future.length === 0}
-            title="Redo (Ctrl+Y)"
+            title="Redo (Ctrl/⌘+Y)"
             aria-label="Redo"
             className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
           >

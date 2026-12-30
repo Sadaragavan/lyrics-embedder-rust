@@ -1,6 +1,6 @@
 # Lyrics Embedder 4
 
-Windows desktop studio for finding, editing, and embedding multi-layer synced and word-by-word lyrics into your local music library.
+Cross-platform desktop studio for Windows, macOS, and Linux for finding, editing, and embedding multi-layer synced and word-by-word lyrics into your local music library.
 
 Built with Tauri v2 + Rust on the backend and React 19 + TypeScript + Tailwind CSS v4 on the frontend. It scans local folders, searches several lyric sources at once, lets you edit primary / translation / romanization layers while the track plays, and writes Poweramp-compatible lyrics tags or `.lrc` sidecars.
 
@@ -53,17 +53,19 @@ Every save follows the same pipeline: authorize the path, check writability, unl
 
 ## Security
 
-- API keys, tokens, and cookies stay in the Rust backend, encrypted with Windows DPAPI. The UI only ever receives boolean "has a secret" flags — plaintext secrets never reach the webview.
-- Every audio path is authorized against the folders you added (canonicalized containment, extension allowlist, temp-file rejection) before it is read or written.
+- API keys, tokens, cookies, drafts, and layer-role metadata stay in the Rust backend, encrypted at rest. Windows uses user-scoped DPAPI (`CryptProtectData` / `CryptUnprotectData`); macOS and Linux use AES-256-GCM authenticated encryption with a random per-user key stored in a `0600` key file inside the app data directory. The UI only ever receives boolean "has a secret" flags — plaintext secrets never reach the webview.
+- Every audio path is authorized against the folders you added (canonicalized containment, extension allowlist, temp-file rejection) before it is read or written. Path comparison is case-insensitive on Windows and case-sensitive on macOS/Linux.
 - Tauri v2 capability ACLs and a strict CSP are configured in `src-tauri/capabilities/default.json` and `src-tauri/tauri.conf.json`.
-- YouTube Music sign-in opens a native WebView2 window; no remote debugging port is opened and no Google security checks are bypassed.
+- Sign-in opens a native system webview window (Edge WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux) with an isolated profile per auth flow. No remote debugging port is opened and no Google security checks are bypassed.
 
 ## Requirements
 
-- Windows 10 or 11 with the WebView2 runtime
+- **Windows 10 or 11** with the WebView2 runtime and the MSVC build tools
+- **macOS 10.13 or newer** with Xcode Command Line Tools (WKWebView is built in; per-flow WKWebsiteDataStore profile isolation requires macOS 14 or newer, with cookie clearing as a fallback on older releases)
+- **Linux** with WebKitGTK 4.1, GTK 3, libsoup 3, and the standard Tauri v2 build dependencies for your distro (for example, on Debian/Ubuntu: `libwebkit2gtk-4.1-dev build-essential libgtk-3-dev libsoup-3.0-dev librsvg2-dev patchelf`; on Fedora: `webkit2gtk4.1-devel gtk3-devel libsoup3-devel librsvg2-devel patchelf`)
 - Node.js 22.13 or newer (use a supported LTS release)
 - pnpm for the Tauri build hooks
-- Rust stable toolchain with the MSVC build tools
+- Rust stable toolchain
 
 ## Getting started
 
@@ -79,10 +81,13 @@ Build a release binary without bundling:
 pnpm tauri:build
 ```
 
-Build the NSIS installer:
+Build platform installers (`"targets": "all"` in `src-tauri/tauri.conf.json`, or choose bundles explicitly):
 
 ```bash
 pnpm tauri:bundle
+pnpm tauri build --bundles nsis                 # Windows
+pnpm tauri build --bundles app,dmg              # macOS
+pnpm tauri build --bundles deb,appimage         # Linux
 ```
 
 ## Keyboard shortcuts
@@ -116,10 +121,10 @@ The Rust suite runs fully offline using loopback mock servers, closed ports, and
 ```
 src-tauri/          Rust backend
   src/audio/        path authorization, save pipeline, tagging, media protocol
-  src/auth/         WebView2 sign-in flows (YouTube Music, Musixmatch, NetEase)
+  src/auth/         system-webview sign-in flows (YouTube Music, Musixmatch, NetEase)
   src/library/      folder scanning
   src/lyrics/       parsing, layer building, TTML, matching
-  src/persistence/  atomic writes, DPAPI secrets, settings, drafts, layer records
+  src/persistence/  atomic writes, cross-platform secret encryption, settings, drafts, layer records
   src/providers/    HTTP client, orchestrator, search cache, provider adapters
   src/services/     batch and AI services
 src/renderer/       React app (features, stores, services, styles)
