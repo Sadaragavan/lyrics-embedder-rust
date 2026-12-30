@@ -16,7 +16,6 @@ import type {
   ProviderSearchResult,
   TrackInfo,
 } from '../../../../shared/types';
-import { draftAutosaver } from '../../services/draftAutosaver';
 import { getElectronApi } from '../../services/electronBridge';
 import { useStore } from '../../stores/createStore';
 import { updateTrackLyrics } from '../../stores/editorStore';
@@ -249,7 +248,6 @@ export function DiscoveryWorkspace({ track }: DiscoveryWorkspaceProps) {
       lineRoles: searchState.localSidecar.lineRoles,
       pushHistory: true,
     });
-    draftAutosaver.scheduleTrackSave(track.id);
     addToast('success', 'Applied local .lrc sidecar');
     setStudioMode('timeline');
   };

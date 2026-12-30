@@ -1,11 +1,12 @@
 import { editorStore, type TrackEditorSession } from '../stores/editorStore';
-import { uiStore } from '../stores/uiStore';
+import { addToast, uiStore } from '../stores/uiStore';
 import { getElectronApi } from './electronBridge';
 
 const AUTOSAVE_DEBOUNCE_MS = 650;
 
 class DraftAutosaverService {
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private pending = new Map<string, Promise<void>>();
 
   scheduleTrackSave(trackId: string): void {
     const existing = this.timers.get(trackId);
@@ -27,14 +28,30 @@ class DraftAutosaverService {
     }
   }
 
-  async flushTrack(trackId: string): Promise<void> {
+  flushTrack(trackId: string): Promise<void> {
+    this.cancelTrack(trackId);
+    const previous = this.pending.get(trackId) ?? Promise.resolve();
+    const next = previous.then(() => this.persistTrack(trackId)).finally(() => {
+      if (this.pending.get(trackId) === next) this.pending.delete(trackId);
+    });
+    this.pending.set(trackId, next);
+    return next;
+  }
+
+  private async persistTrack(trackId: string): Promise<void> {
+    const state = editorStore.getState();
     const session: TrackEditorSession | undefined =
-      editorStore.getState().sessionsByTrackId[trackId];
+      state.sessionsByTrackId[trackId];
     if (!session) return;
 
     try {
-      if (!session.dirty) {
+      if (!session.dirty && state.savingTrackId !== trackId) {
         await getElectronApi().deleteDraft(trackId);
+        editorStore.setState((s) => {
+          const drafts = { ...s.draftsByTrackId };
+          delete drafts[trackId];
+          return { ...s, draftsByTrackId: drafts };
+        });
         return;
       }
 
@@ -45,7 +62,7 @@ class DraftAutosaverService {
         keepWordTimestamps: uiStore.getState().settings.keepWordTimestamps,
         updatedAtMs: Date.now(),
       };
-      await getElectronApi().saveDraft(entry, session.lineRoles);
+      await getElectronApi().saveDraft(entry, session.sourceLineRoles);
       editorStore.setState((s) => ({
         ...s,
         draftsByTrackId: {
@@ -54,7 +71,7 @@ class DraftAutosaverService {
         },
       }));
     } catch {
-      // Draft persistence failures stay non-fatal while user keeps editing in memory.
+      addToast('warning', 'Draft could not be updated', 'Your edits are still open in the editor.');
     }
   }
 }

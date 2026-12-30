@@ -2,7 +2,6 @@ import { useRef } from 'react';
 import { Crosshair, FileCode2 } from 'lucide-react';
 import { formatLrcTimestamp } from '../../../../shared/lyrics';
 import type { TrackInfo } from '../../../../shared/types';
-import { draftAutosaver } from '../../services/draftAutosaver';
 import { useStore } from '../../stores/createStore';
 import { updateTrackLyrics, useTrackEditorSession } from '../../stores/editorStore';
 import { playerStore } from '../../stores/playerStore';
@@ -23,7 +22,6 @@ export function RawLrcEditor({ track }: RawLrcEditorProps) {
 
   const handleChange = (nextText: string): void => {
     updateTrackLyrics(track, nextText, { pushHistory: true });
-    draftAutosaver.scheduleTrackSave(track.id);
   };
 
   const insertPlayheadTag = (): void => {

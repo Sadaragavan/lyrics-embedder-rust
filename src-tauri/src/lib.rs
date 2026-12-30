@@ -178,7 +178,7 @@ pub fn run() {
                                 {
                                     Ok(()) => app.exit(0),
                                     Err(e) => {
-                                        eprintln!("YTM WebView2 smoke failure: {e}");
+                                        eprintln!("YTM sign-in webview smoke failure: {e}");
                                         app.exit(2);
                                     }
                                 }

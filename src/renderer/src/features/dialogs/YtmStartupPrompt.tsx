@@ -97,9 +97,9 @@ export function YtmStartupPrompt() {
         </div>
 
         <p className="mt-2.5 text-xs leading-5 text-[var(--text-secondary)]">
-          Sign in inside a secure Windows Edge WebView2 window to unlock personal YouTube Music
-          search and synced lyrics. Cookies remain encrypted on disk via Windows DPAPI and are never
-          logged or exposed.
+          Sign in inside a secure system webview window to unlock personal YouTube Music search and
+          synced lyrics. Cookies stay encrypted on disk in the Rust backend and are never logged or
+          exposed.
         </p>
 
         <label className="mt-3 flex items-center gap-2 text-xs text-[var(--text-secondary)]">

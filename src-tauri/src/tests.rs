@@ -9,7 +9,9 @@ use std::sync::Arc;
 use base64::Engine as _;
 
 use crate::audio::media_protocol::handle_media_request;
-use crate::audio::path_auth::{authorize_audio_path, is_temp_artifact_name};
+use crate::audio::path_auth::{
+    authorize_audio_path, is_temp_artifact_name, normalize_path_for_compare,
+};
 use crate::audio::save_pipeline::{run_save_pipeline, SavePipelineInput, UnloadForSaveFn};
 use crate::audio::taglib_handler::{
     read_audio_tags, verify_written_audio_lyrics, write_audio_lyrics_to_file,
@@ -22,7 +24,9 @@ use crate::auth::musixmatch_auth::{
 use crate::auth::netease_webview::{
     extract_netease_music_u_cookie, normalize_netease_music_u,
 };
-use crate::auth::webview_session::{should_allow_popup_url, CookiePair};
+use crate::auth::webview_session::{
+    parse_macos_major_version, profile_identifier, should_allow_popup_url, CookiePair,
+};
 use crate::auth::ytmusic_webview::extract_authenticated_ytm_cookie_header;
 use crate::library::scanner::scan_library_folders;
 use crate::logging::{sanitize_log_message, write_log_line_to_paths};
@@ -373,16 +377,75 @@ fn test_lyrics_parse_offset_roles_and_serialize() {
     let doc = parse_lyrics(raw);
     assert_eq!(doc.lyric_type, LyricType::Word);
     assert_eq!(doc.offset_applied_ms, 500);
-    assert_eq!(doc.lines[0].time_ms, Some(1500));
+    assert_eq!(doc.lines[0].time_ms, Some(500));
+    assert!(doc.lines[0].texts[0].starts_with("<00:00.50>"));
     let out_strip = serialize_lyrics(&doc, false);
     assert!(!out_strip.contains("<00:"));
     assert!(!out_strip.contains("[offset:"));
 }
 
 #[test]
+fn test_parser_keeps_lrc_layers_and_handles_non_ascii_timestamps() {
+    let doc = parse_lyrics("[offset:+500]\n[00:10.00]君が好き\n[00:10.00]kimi ga suki\n[00:10.00]I like you");
+    assert_eq!(doc.lines[0].time_ms, Some(9500));
+    assert_eq!(doc.lines[0].texts, ["君が好き", "I like you", "kimi ga suki"]);
+    let saved = crate::lyrics::parse_lyrics_with_roles(
+        "[00:01.00]君が好き\n[00:01.00]kimi ga suki\n[00:01.00]I like you",
+        &[vec![LyricLayerRole::Primary, LyricLayerRole::Translation, LyricLayerRole::Romanization]],
+    );
+    assert_eq!(saved.lines[0].texts, ["君が好き", "kimi ga suki", "I like you"]);
+    assert_eq!(parse_lyrics("[00:10.1２]Text").lyric_type, LyricType::Plain);
+    assert_eq!(parse_lyrics("[00:00.00]\n[00:00.00]Translation").lines[0].texts, ["", "Translation"]);
+}
+
+#[cfg(not(target_os = "windows"))]
+struct TestDpapi;
+
+#[cfg(not(target_os = "windows"))]
+impl DpapiAdapter for TestDpapi {
+    fn protect(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(input.iter().copied().rev().collect())
+    }
+
+    fn unprotect(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.protect(input)
+    }
+}
+
+fn test_dpapi() -> Arc<dyn DpapiAdapter> {
+    #[cfg(target_os = "windows")]
+    return Arc::new(SystemDpapiAdapter::new(Path::new("")));
+    #[cfg(not(target_os = "windows"))]
+    return Arc::new(TestDpapi);
+}
+
+#[test]
 fn test_dpapi_secrets_and_removed_stores() {
     let dir = make_temp_dir("le4-stores");
-    let dpapi = Arc::new(SystemDpapiAdapter);
+    let system = SystemDpapiAdapter::new(&dir);
+    let enc = system.protect(b"super-secret-value").unwrap();
+    assert_ne!(enc, b"super-secret-value");
+    assert_eq!(system.unprotect(&enc).unwrap(), b"super-secret-value");
+    #[cfg(not(target_os = "windows"))]
+    {
+        let enc2 = system.protect(b"super-secret-value").unwrap();
+        assert_ne!(enc, enc2, "AEAD encryption must use fresh nonces");
+        assert!(system.unprotect(b"not-encrypted").is_err());
+        let mut tampered = enc.clone();
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0xff;
+        }
+        assert!(system.unprotect(&tampered).is_err());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key_path = dir.join("local-encryption.key");
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let dpapi = test_dpapi();
     let enc = dpapi.protect(b"super-secret-value").unwrap();
     assert_ne!(enc, b"super-secret-value");
     assert_eq!(dpapi.unprotect(&enc).unwrap(), b"super-secret-value");
@@ -429,6 +492,97 @@ fn test_dpapi_secrets_and_removed_stores() {
     assert!(validate_ai_base_url("http://127.0.0.1:11434/v1").is_some());
     assert!(validate_ai_base_url("http://example.com/v1").is_none());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_path_normalization_is_platform_aware() {
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(
+            normalize_path_for_compare(Path::new(r"\\?\C:\Music\Song.flac")),
+            r"c:\music\song.flac"
+        );
+        assert_eq!(
+            normalize_path_for_compare(Path::new("C:/Music/Song.flac/")),
+            r"c:\music\song.flac"
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use crate::audio::path_auth::{compute_track_id, deduplicate_folders};
+
+        assert_eq!(
+            normalize_path_for_compare(Path::new("/Music/Artist/Song.flac")),
+            "/Music/Artist/Song.flac"
+        );
+        assert_eq!(normalize_path_for_compare(Path::new("/Music/")), "/Music");
+        assert_eq!(normalize_path_for_compare(Path::new("/")), "/");
+        assert_ne!(
+            normalize_path_for_compare(Path::new("/Music/Song.flac")),
+            normalize_path_for_compare(Path::new("/music/song.flac"))
+        );
+        assert_ne!(
+            compute_track_id(Path::new("/Music/Song.flac")),
+            compute_track_id(Path::new("/music/song.flac"))
+        );
+        assert_eq!(
+            deduplicate_folders(vec![
+                "/Music".to_string(),
+                "/music".to_string(),
+                "/Music/".to_string()
+            ]),
+            vec!["/Music".to_string(), "/music".to_string()]
+        );
+
+        let dir = make_temp_dir("le4-layer-case");
+        let layers = LayerRecordStore::new(&dir, test_dpapi());
+        let raw = "[00:01.00]Primary\n[00:01.00]Translation";
+        let roles = vec![vec![LyricLayerRole::Primary, LyricLayerRole::Translation]];
+        layers
+            .save_record("/Music/Song.flac", raw, roles.clone())
+            .unwrap();
+        let doc = parse_lyrics(raw);
+        let (resolved, status) = layers.resolve_for_track("/Music/Song.flac", raw, &doc);
+        assert_eq!(resolved, Some(roles));
+        assert_eq!(status, crate::types::LayerRoleResolutionStatus::Ok);
+        let (missing, _) = layers.resolve_for_track("/music/song.flac", raw, &doc);
+        assert_eq!(missing, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn test_webview_profile_identifiers_are_stable_and_distinct() {
+    let first = profile_identifier("ytm-webview");
+    let again = profile_identifier("ytm-webview");
+    let other = profile_identifier("mxm-webview");
+    assert_eq!(first, again);
+    assert_ne!(first, other);
+    assert!(first.iter().any(|&byte| byte != 0));
+    assert_eq!(parse_macos_major_version("14.5\n"), Some(14));
+    assert_eq!(parse_macos_major_version("15"), Some(15));
+    assert_eq!(parse_macos_major_version(""), None);
+    assert_eq!(parse_macos_major_version("unknown"), None);
+}
+
+#[test]
+fn test_app_state_initialize_uses_working_system_protector() {
+    let dir = make_temp_dir("le4-system-state");
+    let state = AppState::initialize(dir.clone());
+    state
+        .secrets_store
+        .set_secret(SecretKeyName::BoiduApiKey, "system-secret-123")
+        .unwrap();
+    let reopened = AppState::initialize(dir.clone());
+    assert_eq!(
+        reopened.secrets_store.get_resolved().boidu_api_key.as_deref(),
+        Some("system-secret-123")
+    );
+    let encrypted = fs::read(dir.join("secrets.enc.bin")).unwrap();
+    assert!(!encrypted
+        .windows(b"system-secret-123".len())
+        .any(|window| window == b"system-secret-123"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -488,6 +642,13 @@ fn test_path_auth_and_media_protocol_ranges() {
 
 #[tokio::test]
 async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
+    use lofty::config::{ParseOptions, WriteOptions};
+    use lofty::file::AudioFile;
+    use lofty::id3::v2::{Frame, UniqueFileIdentifierFrame};
+    use lofty::mp4::{Atom, AtomData, AtomIdent, Mp4File};
+    use lofty::mpeg::MpegFile;
+    use lofty::tag::TagExt;
+
     let dir = make_temp_dir("le4-audio");
     let music = dir.join("lib");
     let app_data = dir.join("appdata");
@@ -518,16 +679,38 @@ async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
     let wav_bytes = create_wav_bytes(300);
     fs::write(&wav_p, &wav_bytes).unwrap();
 
+    let parse = ParseOptions::new().read_properties(false);
+    let write = WriteOptions::new();
+    let artist = AtomIdent::Fourcc(*b"\xa9ART");
+    let m4a = Mp4File::read_from(&mut fs::File::open(&m4a_p).unwrap(), parse).unwrap();
+    let mut ilst = m4a.ilst().unwrap().clone();
+    ilst.insert(Atom::new(artist.clone(), AtomData::UTF8("Second artist".into())));
+    ilst.save_to_path(&m4a_p, write).unwrap();
+
+    let mp3 = MpegFile::read_from(&mut fs::File::open(&mp3_p).unwrap(), parse).unwrap();
+    let mut id3 = mp3.id3v2().unwrap().clone();
+    id3.insert_user_text("replaygain_track_gain".into(), "-3.00 dB".into());
+    id3.insert(Frame::UniqueFileIdentifier(UniqueFileIdentifierFrame::new(
+        "http://musicbrainz.org".into(), b"test-recording-id".to_vec(),
+    )));
+    id3.save_to_path(&mp3_p, write).unwrap();
+
     // Test read + write + verify on FLAC, OPUS & M4A (including freeform LYRICS* removal!)
     for p in [&flac_p, &opus_p, &m4a_p] {
         write_audio_lyrics_to_file(p, "[00:02.00]Synced line", true).unwrap();
         assert!(verify_written_audio_lyrics(p, "[00:02.00]Synced line", true).unwrap());
     }
+    let reread = Mp4File::read_from(&mut fs::File::open(&m4a_p).unwrap(), parse).unwrap();
+    assert_eq!(reread.ilst().unwrap().get(&artist), ilst.get(&artist));
 
     // Test MP3 secondary USLT cleanup flag
     let mp3_before = read_audio_tags(&mp3_p).unwrap();
     assert_eq!(mp3_before.format, AudioFormat::Mp3);
     assert_eq!(mp3_before.extra_lyric_tags.len(), 1);
+    write_audio_lyrics_to_file(&mp3_p, "[00:02.00]Keep extra", false).unwrap();
+    let kept = read_audio_tags(&mp3_p).unwrap();
+    assert_eq!(kept.embedded_lyrics_raw.as_deref(), Some("[00:02.00]Keep extra"));
+    assert_eq!(kept.extra_lyric_tags[0].value, "Extra");
     write_audio_lyrics_to_file(&mp3_p, "[00:03.00]Updated MP3", true).unwrap();
     let mp3_after = read_audio_tags(&mp3_p).unwrap();
     assert_eq!(
@@ -535,10 +718,16 @@ async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
         Some("[00:03.00]Updated MP3")
     );
     assert!(mp3_after.extra_lyric_tags.is_empty());
+    let reread = MpegFile::read_from(&mut fs::File::open(&mp3_p).unwrap(), parse).unwrap();
+    let tag = reread.id3v2().unwrap();
+    assert!((tag).into_iter().any(|frame| matches!(frame, Frame::UserText(text)
+        if text.description == "replaygain_track_gain" && text.content == "-3.00 dB")));
+    assert!((tag).into_iter().any(|frame| matches!(frame, Frame::UniqueFileIdentifier(ufid)
+        if ufid.owner == "http://musicbrainz.org" && ufid.identifier == b"test-recording-id")));
 
     // Run save pipeline on WAV (forces sidecar) & FLAC with backup + draft cleanup + layer record
-    let dpapi = Arc::new(SystemDpapiAdapter);
-    let drafts = DraftsStore::new(&app_data);
+    let dpapi = test_dpapi();
+    let drafts = DraftsStore::new(&app_data, dpapi.clone());
     let layers = LayerRecordStore::new(&app_data, dpapi);
     let settings = SettingsStore::new(&app_data).load();
     let allowed = vec![music.to_string_lossy().to_string()];
@@ -548,10 +737,10 @@ async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
         .save_draft(DraftEntry {
             track_id: "t-flac".to_string(),
             file_path: flac_p.to_string_lossy().to_string(),
-            raw_text: "draft".to_string(),
+            raw_text: "[00:01.00]Line\n[00:01.00]Linea".to_string(),
             keep_word_timestamps: true,
             updated_at_ms: 1,
-        })
+        }, Some(vec![vec![LyricLayerRole::Primary, LyricLayerRole::Translation]]))
         .unwrap();
 
     let flac_save = run_save_pipeline(
@@ -563,6 +752,7 @@ async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
             remove_extra_lyric_tags: true,
             create_backup: true,
             line_roles: Some(vec![vec![LyricLayerRole::Primary, LyricLayerRole::Translation]]),
+            preserve_draft: false,
         },
         &allowed,
         &settings,
@@ -575,7 +765,7 @@ async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
     assert!(flac_save.wrote_embedded);
     assert!(flac_save.wrote_sidecar);
     assert!(flac_save.backup_path.is_some());
-    assert!(drafts.load().is_empty());
+    assert!(drafts.load().unwrap().is_empty());
 
     let wav_save = run_save_pipeline(
         SavePipelineInput {
@@ -586,6 +776,7 @@ async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
             remove_extra_lyric_tags: true,
             create_backup: false,
             line_roles: None,
+            preserve_draft: false,
         },
         &allowed,
         &settings,
@@ -608,6 +799,18 @@ async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
     assert_eq!(tracks.len(), 5);
     let (_, stats2) = scan_library_folders(&allowed, &tracks, &layers, false);
     assert_eq!(stats2.re_read, 0);
+
+    let raw = "[00:01.00]君が好き\n[00:01.00]kimi ga suki\n[00:01.00]I like you";
+    let assigned = vec![vec![LyricLayerRole::Primary, LyricLayerRole::Translation, LyricLayerRole::Romanization]];
+    fs::write(wav_p.with_extension("lrc"), raw).unwrap();
+    layers.save_record(&wav_p.to_string_lossy(), raw, assigned.clone()).unwrap();
+    let (tracks, _) = scan_library_folders(&allowed, &[], &layers, true);
+    crate::persistence::LibraryStore::new(&app_data).save(&allowed, &tracks).unwrap();
+    let reopened = AppState::initialize_with_dpapi(app_data, test_dpapi());
+    let library = reopened.library.read().unwrap();
+    let wav = library.tracks.iter().find(|track| track.format == AudioFormat::Wav).unwrap();
+    assert_eq!(wav.saved_line_roles, Some(assigned));
+    assert_eq!(wav.active_lyrics.lines[0].texts, ["君が好き", "kimi ga suki", "I like you"]);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -696,6 +899,42 @@ fn test_crypto_and_ytm_cookie_extraction() {
     .unwrap();
     assert!(host_priority.contains("PREF=specific"));
     assert!(!host_priority.contains("PREF=broad"));
+}
+
+#[tokio::test]
+async fn test_provider_http_errors_hide_query_values_and_responses_are_bounded() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let alternate = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_port = alternate.local_addr().unwrap().port();
+    alternate.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        for reply in [
+            format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "HTTP/1.1 200 OK\r\nContent-Length: 8388609\r\nConnection: close\r\n\r\n".into(),
+            "not HTTP\r\n".into(),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            use std::io::BufRead;
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(reader.read_until(b'\n', &mut request).unwrap() > 0);
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let http = ProviderHttpClient::new(Arc::new(NetworkBlockerService::from_env()));
+    let url = format!("http://127.0.0.1:{port}/?usertoken=test-query-value");
+    let redirect = http.get_bytes(&url, &[("X-API-Key", "test-header-value")], 2_000).await.unwrap();
+    assert_eq!(redirect.status, 302);
+    assert_eq!(alternate.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    let large = http.get_bytes(&url, &[], 2_000).await.err().unwrap();
+    assert!(large.message.contains("8 MiB"));
+    let failed = http.get_bytes(&url, &[], 2_000).await.err().unwrap();
+    assert!(!format!("{failed:?}").contains("test-query-value"));
+    assert!(!failed.message.contains("usertoken"));
+    server.join().unwrap();
 }
 
 #[tokio::test]
@@ -1080,7 +1319,7 @@ async fn test_boidu_unison_and_musixmatch_auth_offline() {
 
     // Anonymous apic-desktop token.get fetch path is deprecated/unsupported and does not hit network
     let dir = make_temp_dir("le4-mxm-auth");
-    let app_state = Arc::new(AppState::initialize(dir.clone()));
+    let app_state = Arc::new(AppState::initialize_with_dpapi(dir.clone(), test_dpapi()));
     let (fetched, eff_settings, err_msg) = fetch_and_save_musixmatch_token(&app_state).await;
     assert!(!fetched);
     assert!(!eff_settings.has_musixmatch_token);
@@ -2772,8 +3011,23 @@ async fn test_batch_save_honors_cancel_and_releases_lock() {
         })
         .collect();
 
-    let drafts = DraftsStore::new(&dir);
-    let layers = LayerRecordStore::new(&dir, Arc::new(SystemDpapiAdapter));
+    let drafts = DraftsStore::new(&dir, test_dpapi());
+    let draft = DraftEntry {
+        track_id: items[0].track_id.clone(),
+        file_path: items[0].file_path.clone(),
+        raw_text: "[00:01.00]My unsaved edit".into(),
+        keep_word_timestamps: true,
+        updated_at_ms: 1,
+    };
+    let roles = vec![vec![LyricLayerRole::Primary]];
+    fs::write(dir.join("drafts.json"), serde_json::to_vec(&std::collections::HashMap::from([
+        (draft.track_id.clone(), &draft),
+    ])).unwrap()).unwrap();
+    assert!(drafts.load().unwrap()[&draft.track_id].line_roles.is_none());
+    drafts.save_draft(draft.clone(), Some(roles.clone())).unwrap();
+    assert!(!dir.join("drafts.json").exists());
+    assert!(!fs::read(dir.join("drafts.enc.bin")).unwrap().windows(draft.raw_text.len()).any(|window| window == draft.raw_text.as_bytes()));
+    let layers = LayerRecordStore::new(&dir, test_dpapi());
     let settings = SettingsStore::new(&dir).load();
     let allowed = vec![music.to_string_lossy().to_string()];
     let service = Arc::new(BatchService::new());
@@ -2790,6 +3044,7 @@ async fn test_batch_save_honors_cancel_and_releases_lock() {
 
     assert_eq!(results.len(), 3);
     assert!(results[0].result.ok);
+    assert_eq!(results[0].result.warning_message.as_deref(), Some("An existing editor draft was kept."));
     for skipped in &results[1..] {
         assert!(!skipped.result.ok);
         assert_eq!(skipped.result.error_message.as_deref(), Some("Canceled by user."));
@@ -2804,4 +3059,7 @@ async fn test_batch_save_honors_cancel_and_releases_lock() {
         .await
         .unwrap();
     assert!(again.iter().all(|r| r.result.ok));
+    let recovered = drafts.load().unwrap();
+    assert_eq!(recovered[&draft.track_id].entry.raw_text, draft.raw_text);
+    assert_eq!(recovered[&draft.track_id].line_roles, Some(roles));
 }

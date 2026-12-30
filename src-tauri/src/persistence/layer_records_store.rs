@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::lyrics::{attach_line_roles, compute_lyric_fingerprint, serialize_lyrics};
-use crate::types::{
-    LayerRoleResolutionStatus, LyricDocument, LyricLayerRole,
-};
+use crate::audio::path_auth::normalize_path_for_compare;
+use crate::lyrics::{compute_lyric_fingerprint, serialize_lyrics};
+use crate::types::{LayerRoleResolutionStatus, LyricDocument, LyricLayerRole};
 
 use super::atomic_fs::atomic_write_bytes;
 use super::dpapi::DpapiAdapter;
@@ -29,6 +28,7 @@ struct LayerRecordsMap {
 pub struct LayerRecordStore {
     file_path: PathBuf,
     dpapi: Arc<dyn DpapiAdapter>,
+    lock: Mutex<()>,
 }
 
 impl LayerRecordStore {
@@ -36,16 +36,21 @@ impl LayerRecordStore {
         Self {
             file_path: user_data_dir.join("layer-records.enc.bin"),
             dpapi,
+            lock: Mutex::new(()),
         }
     }
 
     fn normalize_key(file_path: &str) -> String {
-        file_path.replace('/', "\\").to_ascii_lowercase()
+        normalize_path_for_compare(Path::new(file_path))
     }
 
     fn load_map(&self) -> Result<LayerRecordsMap, String> {
-        let Ok(enc) = std::fs::read(&self.file_path) else {
-            return Ok(LayerRecordsMap::default());
+        let enc = match std::fs::read(&self.file_path) {
+            Ok(enc) => enc,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LayerRecordsMap::default())
+            }
+            Err(err) => return Err(err.to_string()),
         };
         let plain = self.dpapi.unprotect(&enc).map_err(|e| format!("{e}"))?;
         serde_json::from_slice(&plain).map_err(|e| format!("{e}"))
@@ -64,7 +69,11 @@ impl LayerRecordStore {
         raw_lyrics: &str,
         line_roles: Vec<Vec<LyricLayerRole>>,
     ) -> anyhow::Result<()> {
-        let mut map = self.load_map().unwrap_or_default();
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Layer record store lock error."))?;
+        let mut map = self.load_map().map_err(anyhow::Error::msg)?;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -96,7 +105,14 @@ impl LayerRecordStore {
         };
 
         let key = Self::normalize_key(file_path);
-        let Some(entry) = map.records.get(&key) else {
+        #[cfg(target_os = "windows")]
+        let entry = map
+            .records
+            .get(&key)
+            .or_else(|| map.records.get(&format!(r"\\?\{key}")));
+        #[cfg(not(target_os = "windows"))]
+        let entry = map.records.get(&key);
+        let Some(entry) = entry else {
             return if is_multi_layer {
                 (None, LayerRoleResolutionStatus::Unconfirmed)
             } else {
@@ -105,19 +121,28 @@ impl LayerRecordStore {
         };
 
         let current_hash = compute_lyric_fingerprint(raw_lyrics);
-        if entry.content_hash == current_hash && entry.line_roles.len() == doc.lines.len() {
-            return (Some(entry.line_roles.clone()), LayerRoleResolutionStatus::Ok);
+        let shape_matches = entry.line_roles.len() == doc.lines.len()
+            && entry
+                .line_roles
+                .iter()
+                .zip(&doc.lines)
+                .all(|(roles, line)| roles.len() == line.texts.len());
+        if entry.content_hash == current_hash && shape_matches {
+            return (
+                Some(entry.line_roles.clone()),
+                LayerRoleResolutionStatus::Ok,
+            );
         }
 
         // Also match serialized canonical fingerprint if whitespace differed
         let canon = serialize_lyrics(doc, true);
-        if entry.content_hash == compute_lyric_fingerprint(&canon)
-            && entry.line_roles.len() == doc.lines.len()
-        {
-            return (Some(entry.line_roles.clone()), LayerRoleResolutionStatus::Ok);
+        if entry.content_hash == compute_lyric_fingerprint(&canon) && shape_matches {
+            return (
+                Some(entry.line_roles.clone()),
+                LayerRoleResolutionStatus::Ok,
+            );
         }
 
-        let _ = attach_line_roles;
         if is_multi_layer {
             (None, LayerRoleResolutionStatus::ChangedExternally)
         } else {

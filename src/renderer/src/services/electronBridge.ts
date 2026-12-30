@@ -67,7 +67,7 @@ function createTauriBridge(): ElectronApi {
     exportLyrics: (input) => invoke<ExportLyricsResult>('export_lyrics', { input }),
     aiTransformLyrics: (req) => invoke<AiTransformResult>('ai_transform_lyrics', { req }),
     loadDrafts: () => invoke<Record<string, DraftEntry>>('load_drafts'),
-    saveDraft: (entry) => invoke<void>('save_draft', { entry }),
+    saveDraft: (entry, lineRoles) => invoke<void>('save_draft', { entry, lineRoles }),
     deleteDraft: (trackId) => invoke<void>('delete_draft', { trackId }),
     batchFetchLyrics: (trackIds) => invoke<BatchFetchItemResult[]>('batch_fetch_lyrics', { trackIds }),
     batchCancelFetch: () => invoke<void>('batch_cancel_fetch'),

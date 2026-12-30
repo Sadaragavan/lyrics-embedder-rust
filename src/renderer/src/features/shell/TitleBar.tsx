@@ -80,12 +80,12 @@ export function TitleBar() {
           type="button"
           onClick={() => setCommandPaletteOpen(true)}
           className="flex items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
-          title="Open Command Palette (Ctrl+K)"
+          title="Open Command Palette (Ctrl/⌘+K)"
         >
           <Command className="h-3 w-3 text-[var(--accent)]" aria-hidden="true" />
           <span className="hidden md:inline">Commands</span>
           <kbd className="rounded bg-[var(--bg-input)] px-1.5 py-0.2 text-[10px] font-mono text-[var(--text-muted)]">
-            Ctrl+K
+            Ctrl/⌘ K
           </kbd>
         </button>
 

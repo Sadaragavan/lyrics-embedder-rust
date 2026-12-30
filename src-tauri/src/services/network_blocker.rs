@@ -57,7 +57,7 @@ impl NetworkBlockerService {
             .unwrap_or(0);
         if let Ok(mut guard) = self.blocked.lock() {
             guard.push(BlockedNetworkRequest {
-                url: raw_url.to_string(),
+                url: origin.clone(),
                 timestamp: ts,
             });
         }

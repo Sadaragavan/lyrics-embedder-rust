@@ -6,6 +6,8 @@ use serde_json::Value;
 
 use crate::services::network_blocker::NetworkBlockerService;
 
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub enum HttpErrorKind {
     Blocked,
@@ -75,8 +77,8 @@ fn classify_send_error(err: &reqwest::Error, timeout_ms: u64) -> HttpError {
         )
     } else {
         (
-            HttpErrorKind::Network(format!("{err}")),
-            format!("Network error: {err}"),
+            HttpErrorKind::Network("Request failed".into()),
+            "Network error: request failed.".into(),
         )
     };
     HttpError {
@@ -90,11 +92,11 @@ fn body_read_error(err: &reqwest::Error) -> HttpError {
     let kind = if err.is_timeout() {
         HttpErrorKind::Timeout
     } else {
-        HttpErrorKind::Network(format!("{err}"))
+        HttpErrorKind::Network("Response body read failed".into())
     };
     HttpError {
         kind,
-        message: format!("Failed reading response body: {err}"),
+        message: "Failed reading response body.".into(),
         unreachable: false,
     }
 }
@@ -111,6 +113,35 @@ pub struct HttpResponseData {
     pub status: u16,
     pub body: Vec<u8>,
     pub retry_after_sec: Option<u64>,
+}
+
+async fn read_response(mut response: reqwest::Response) -> Result<HttpResponseData, HttpError> {
+    let status = response.status().as_u16();
+    let retry_after_sec = parse_retry_after(response.headers());
+    let mut body = Vec::new();
+    let too_large = || HttpError {
+        kind: HttpErrorKind::Network("Response too large".into()),
+        message: "Provider response exceeded the 8 MiB limit.".into(),
+        unreachable: false,
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    // Reqwest decodes HTTP compression before yielding these chunks.
+    while let Some(chunk) = response.chunk().await.map_err(|e| body_read_error(&e))? {
+        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(HttpResponseData {
+        status,
+        body,
+        retry_after_sec,
+    })
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
@@ -136,8 +167,12 @@ impl HttpResponseData {
 
     pub fn json_value(&self) -> Result<Value, HttpError> {
         serde_json::from_slice(&self.body).map_err(|e| HttpError {
-            kind: HttpErrorKind::Parse(format!("{e}")),
-            message: format!("Invalid JSON response: {e}"),
+            kind: HttpErrorKind::Parse("Invalid JSON response".into()),
+            message: format!(
+                "Invalid JSON response at line {}, column {}.",
+                e.line(),
+                e.column()
+            ),
             unreachable: false,
         })
     }
@@ -150,11 +185,27 @@ pub struct ProviderHttpClient {
 
 impl ProviderHttpClient {
     pub fn new(blocker: Arc<NetworkBlockerService>) -> Self {
+        let redirect_blocker = blocker.clone();
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(12))
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                // Custom credentials (including X-API-Key) must stay on the original origin.
+                if attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|url| url.origin() != attempt.url().origin())
+                {
+                    return attempt.stop();
+                }
+                if redirect_blocker.check_url(attempt.url().as_str()).is_err() {
+                    return attempt.stop();
+                }
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("Provider HTTP client configuration must be valid");
         Self { client, blocker }
     }
 
@@ -165,6 +216,10 @@ impl ProviderHttpClient {
                 HeaderName::from_bytes(k.as_bytes()),
                 HeaderValue::from_str(v),
             ) {
+                let mut val = val;
+                if matches!(name.as_str(), "authorization" | "cookie" | "x-api-key") {
+                    val.set_sensitive(true);
+                }
                 map.insert(name, val);
             }
         }
@@ -189,14 +244,7 @@ impl ProviderHttpClient {
             .await
             .map_err(|e| classify_send_error(&e, timeout_ms))?;
 
-        let status = resp.status().as_u16();
-        let retry_after_sec = parse_retry_after(resp.headers());
-        let bytes = resp.bytes().await.map_err(|e| body_read_error(&e))?;
-        Ok(HttpResponseData {
-            status,
-            body: bytes.to_vec(),
-            retry_after_sec,
-        })
+        read_response(resp).await
     }
 
     pub async fn post_form(
@@ -224,41 +272,7 @@ impl ProviderHttpClient {
             .await
             .map_err(|e| classify_send_error(&e, timeout_ms))?;
 
-        let status = resp.status().as_u16();
-        let retry_after_sec = parse_retry_after(resp.headers());
-        let bytes = resp.bytes().await.map_err(|e| body_read_error(&e))?;
-        Ok(HttpResponseData {
-            status,
-            body: bytes.to_vec(),
-            retry_after_sec,
-        })
-    }
-
-    pub async fn post_json(
-        &self,
-        url: &str,
-        json_body: &Value,
-        headers: &[(&str, &str)],
-        timeout_ms: u64,
-    ) -> anyhow::Result<Value> {
-        if let Err(reason) = self.blocker.check_url(url) {
-            anyhow::bail!("{reason}");
-        }
-        let resp = self
-            .client
-            .post(url)
-            .headers(Self::build_headers(headers))
-            .json(json_body)
-            .timeout(Duration::from_millis(timeout_ms))
-            .send()
-            .await?;
-
-        let status = resp.status();
-        let bytes = resp.bytes().await?;
-        if !status.is_success() {
-            anyhow::bail!("HTTP error status {}", status.as_u16());
-        }
-        Ok(serde_json::from_slice(&bytes)?)
+        read_response(resp).await
     }
 
     pub async fn post_json_checked(
@@ -281,15 +295,6 @@ impl ProviderHttpClient {
             .await
             .map_err(|e| classify_send_error(&e, timeout_ms))?;
 
-        let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(|e| body_read_error(&e))?;
-        if !(200..300).contains(&status) {
-            return Err(HttpError::status(status));
-        }
-        serde_json::from_slice(&bytes).map_err(|e| HttpError {
-            kind: HttpErrorKind::Parse(format!("{e}")),
-            message: format!("Invalid JSON response: {e}"),
-            unreachable: false,
-        })
+        read_response(resp).await?.ensure_success()?.json_value()
     }
 }

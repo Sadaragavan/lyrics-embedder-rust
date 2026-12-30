@@ -6,7 +6,9 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::{oneshot, Mutex};
 
 use crate::auth::webview_session::ActiveWebviewAuth;
-use crate::persistence::dpapi::SystemDpapiAdapter;
+use crate::library::scanner::choose_lyrics;
+use crate::lyrics::parse_lyrics_with_roles;
+use crate::persistence::dpapi::{DpapiAdapter, SystemDpapiAdapter};
 use crate::persistence::{
     DraftsStore, LayerRecordStore, LibraryStore, RemovedLyricsStore, SecretsStore, SettingsStore,
 };
@@ -37,6 +39,7 @@ pub struct AppState {
     pub library: RwLock<LibrarySnapshot>,
     pub active_searches: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub unload_waiters: Mutex<HashMap<String, Vec<oneshot::Sender<()>>>>,
+    pub audio_writes: Mutex<()>,
     pub ytm_auth: Mutex<Option<ActiveWebviewAuth>>,
     pub mxm_auth: Mutex<Option<ActiveWebviewAuth>>,
     pub netease_auth: Mutex<Option<ActiveWebviewAuth>>,
@@ -44,11 +47,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn initialize(user_data_dir: PathBuf) -> Self {
+        let dpapi = Arc::new(SystemDpapiAdapter::new(&user_data_dir));
+        Self::initialize_with_dpapi(user_data_dir, dpapi)
+    }
+
+    pub(crate) fn initialize_with_dpapi(user_data_dir: PathBuf, dpapi: Arc<dyn DpapiAdapter>) -> Self {
         let _ = std::fs::create_dir_all(&user_data_dir);
-        let dpapi = Arc::new(SystemDpapiAdapter);
         let settings_store = SettingsStore::new(&user_data_dir);
         let library_store = LibraryStore::new(&user_data_dir);
-        let drafts_store = DraftsStore::new(&user_data_dir);
+        let drafts_store = DraftsStore::new(&user_data_dir, dpapi.clone());
         let secrets_store = SecretsStore::new(&user_data_dir, dpapi.clone());
         let layer_records = LayerRecordStore::new(&user_data_dir, dpapi);
         let removed_store = RemovedLyricsStore::new(&user_data_dir);
@@ -58,10 +65,20 @@ impl AppState {
         let http_client = ProviderHttpClient::new(network_blocker.clone());
         let batch_service = BatchService::new();
 
-        let cached_lib = library_store.load();
+        let mut cached_lib = library_store.load();
         let mut path_map = HashMap::new();
-        for t in &cached_lib.tracks {
+        for t in &mut cached_lib.tracks {
             path_map.insert(t.id.clone(), PathBuf::from(&t.file_path));
+            let embedded = t.embedded_lyrics_raw.as_deref().unwrap_or_default();
+            let sidecar = t.sidecar_lyrics_raw.as_deref().unwrap_or_default();
+            let (raw, doc) = choose_lyrics(t.format, embedded, sidecar);
+            if !doc.lines.is_empty() {
+                let (roles, status) = layer_records.resolve_for_track(&t.file_path, raw, &doc);
+                t.active_lyrics = roles.as_ref().map_or(doc, |roles| parse_lyrics_with_roles(raw, roles));
+                t.saved_line_roles = roles;
+                t.layer_role_status = Some(status);
+                t.status.lyric_type = t.active_lyrics.lyric_type;
+            }
         }
 
         Self {
@@ -83,6 +100,7 @@ impl AppState {
             }),
             active_searches: Mutex::new(HashMap::new()),
             unload_waiters: Mutex::new(HashMap::new()),
+            audio_writes: Mutex::new(()),
             ytm_auth: Mutex::new(None),
             mxm_auth: Mutex::new(None),
             netease_auth: Mutex::new(None),

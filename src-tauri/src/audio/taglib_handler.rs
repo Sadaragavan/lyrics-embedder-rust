@@ -1,9 +1,16 @@
+use std::fs::File;
 use std::path::Path;
 
-use lofty::config::WriteOptions;
+use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::flac::FlacFile;
+use lofty::id3::v2::{Frame, Id3v2Tag, Id3v2Version, UnsynchronizedTextFrame};
+use lofty::mp4::{Atom, AtomData, AtomIdent, Mp4File};
+use lofty::mpeg::MpegFile;
+use lofty::ogg::{OggPictureStorage, OpusFile, VorbisComments};
 use lofty::prelude::{Accessor, ItemKey};
-use lofty::tag::{ItemValue, Tag, TagItem};
+use lofty::tag::{items::UNKNOWN_LANGUAGE, Tag, TagExt};
+use lofty::TextEncoding;
 
 use crate::types::{AudioFormat, ExtraLyricTag, TrackMetadata};
 
@@ -19,11 +26,29 @@ pub struct AudioTagReadResult {
 
 fn is_extra_lyric_key(key_str: &str) -> bool {
     let upper = key_str.to_ascii_uppercase();
-    upper.contains("LYRICS") || upper.starts_with("USLT") || upper.starts_with("SYLT")
+    upper.starts_with("LYRICS")
+        || upper == "UNSYNCEDLYRICS"
+        || upper == "SYNCEDLYRICS"
+        || upper == "USLT"
+        || upper == "SYLT"
 }
 
-fn extract_lyrics_from_tag(tag: &Tag, primary: &mut Option<String>, extras: &mut Vec<ExtraLyricTag>) {
-    for item in tag.items() {
+fn extract_lyrics_from_tag(
+    tag: &Tag,
+    primary: &mut Option<String>,
+    extras: &mut Vec<ExtraLyricTag>,
+) {
+    let canonical_uslt = |item: &lofty::tag::TagItem| {
+        tag.tag_type() == lofty::tag::TagType::Id3v2
+            && *item.key() == ItemKey::Lyrics
+            && *item.lang() == UNKNOWN_LANGUAGE
+            && item.description().is_empty()
+    };
+    let items = tag
+        .items()
+        .filter(|item| canonical_uslt(item))
+        .chain(tag.items().filter(|item| !canonical_uslt(item)));
+    for item in items {
         let Some(val) = item.value().text() else {
             continue;
         };
@@ -95,7 +120,10 @@ pub fn read_audio_tags(file_path: &Path) -> anyhow::Result<AudioTagReadResult> {
             extract_lyrics_from_tag(pt, &mut embedded_lyrics_raw, &mut extra_lyric_tags);
         }
         for t in tagged.tags() {
-            if primary_tag.is_some_and(|p| p.tag_type() == t.tag_type()) {
+            if tagged
+                .primary_tag()
+                .is_some_and(|p| p.tag_type() == t.tag_type())
+            {
                 continue;
             }
             extract_lyrics_from_tag(t, &mut embedded_lyrics_raw, &mut extra_lyric_tags);
@@ -103,10 +131,9 @@ pub fn read_audio_tags(file_path: &Path) -> anyhow::Result<AudioTagReadResult> {
 
         // If primary wasn't found under ItemKey::Lyrics, promote UNSYNCEDLYRICS if present.
         if embedded_lyrics_raw.is_none() {
-            if let Some(pos) = extra_lyric_tags
-                .iter()
-                .position(|e| e.key.eq_ignore_ascii_case("UNSYNCEDLYRICS") || e.key.eq_ignore_ascii_case("LYRICS"))
-            {
+            if let Some(pos) = extra_lyric_tags.iter().position(|e| {
+                e.key.eq_ignore_ascii_case("UNSYNCEDLYRICS") || e.key.eq_ignore_ascii_case("LYRICS")
+            }) {
                 embedded_lyrics_raw = Some(extra_lyric_tags.remove(pos).value);
             }
         }
@@ -144,7 +171,10 @@ fn ensure_flac_end_padding(target_path: &Path) -> anyhow::Result<()> {
                 return Ok(());
             }
             bytes[pos] = block_type;
-            bytes.splice(next..next, [0x81u8, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00]);
+            bytes.splice(
+                next..next,
+                [0x81u8, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00],
+            );
             std::fs::write(target_path, &bytes)?;
             return Ok(());
         }
@@ -160,70 +190,185 @@ pub fn write_audio_lyrics_to_file(
 ) -> anyhow::Result<()> {
     let format = detect_audio_format(target_path)
         .ok_or_else(|| anyhow::anyhow!("Unsupported audio format: {}", target_path.display()))?;
-    if format == AudioFormat::Wav {
-        anyhow::bail!("WAV files cannot embed LYRICS tags safely; save as .lrc sidecar.");
-    }
-    if format == AudioFormat::Flac {
-        ensure_flac_end_padding(target_path)?;
-    }
+    let lyrics = lyrics_raw.trim();
+    let options = ParseOptions::new().read_properties(false);
+    let write_options = WriteOptions::new();
+    // Edit the format-specific tags. Converting through `Tag` loses native values and frames.
+    match format {
+        AudioFormat::Wav => anyhow::bail!("WAV files use .lrc sidecars."),
+        AudioFormat::M4a => {
+            let audio = Mp4File::read_from(&mut File::open(target_path)?, options)?;
+            let mut tag = audio.ilst().cloned().unwrap_or_default();
+            let main = AtomIdent::Fourcc(*b"\xa9lyr");
+            let mut values = Vec::new();
+            if !lyrics.is_empty() {
+                values.push(AtomData::UTF8(lyrics.to_string()));
+            }
+            if !remove_extra_lyric_tags {
+                values.extend(
+                    tag.get(&main)
+                        .into_iter()
+                        .flat_map(Atom::data)
+                        .skip(1)
+                        .cloned(),
+                );
+            }
+            tag.retain(|atom| match atom.ident() {
+                AtomIdent::Freeform { name, .. } => {
+                    !remove_extra_lyric_tags || !is_extra_lyric_key(name)
+                }
+                id => *id != main,
+            });
+            if let Some(atom) = Atom::from_collection(main, values) {
+                tag.insert(atom);
+            }
+            tag.save_to_path(target_path, write_options)?;
+            let reread = Mp4File::read_from(&mut File::open(target_path)?, options)?;
+            verify_tag(reread.ilst(), &tag, write_options)?;
+        }
+        AudioFormat::Mp3 => {
+            let audio = MpegFile::read_from(&mut File::open(target_path)?, options)?;
+            let mut tag = audio.id3v2().cloned().unwrap_or_default();
+            let write_options =
+                WriteOptions::new().use_id3v23(tag.original_version() == Id3v2Version::V3);
+            edit_id3_lyrics(&mut tag, lyrics, remove_extra_lyric_tags);
+            tag.save_to_path(target_path, write_options)?;
 
-    let mut tagged = lofty::read_from_path(target_path)?;
-    let primary_type = tagged.primary_tag_type();
-    if tagged.primary_tag().is_none() {
-        tagged.insert_tag(Tag::new(primary_type));
-    }
-
-    let trimmed = lyrics_raw.trim();
-    let tag_types: Vec<_> = tagged.tags().iter().map(|t| t.tag_type()).collect();
-
-    for tt in tag_types {
-        let Some(tag) = tagged.tag_mut(tt) else {
-            continue;
-        };
-        let mut preserved_extra_lyrics: Vec<TagItem> = Vec::new();
-        let mut lyrics_seen = 0usize;
-
-        if !remove_extra_lyric_tags {
-            for item in tag.items() {
-                if *item.key() == ItemKey::Lyrics {
-                    if lyrics_seen > 0 {
-                        preserved_extra_lyrics.push(item.clone());
-                    }
-                    lyrics_seen += 1;
-                } else if let ItemKey::Unknown(k) = item.key() {
-                    if is_extra_lyric_key(k.as_str()) {
-                        preserved_extra_lyrics.push(item.clone());
-                    }
+            let mut ape = audio.ape().cloned();
+            if let Some(tag) = ape.as_mut().filter(|_| remove_extra_lyric_tags) {
+                let keys: Vec<_> = (&*tag)
+                    .into_iter()
+                    .map(|item| item.key())
+                    .filter(|key| is_extra_lyric_key(key))
+                    .map(str::to_owned)
+                    .collect();
+                for key in &keys {
+                    tag.remove(key);
+                }
+                if !keys.is_empty() {
+                    tag.save_to_path(target_path, write_options)?;
                 }
             }
+            let reread = MpegFile::read_from(&mut File::open(target_path)?, options)?;
+            let expected_ids = (&tag).into_iter().map(Frame::id_str);
+            let actual_ids = reread.id3v2().into_iter().flatten().map(Frame::id_str);
+            anyhow::ensure!(
+                expected_ids.eq(actual_ids),
+                "ID3 frames changed during the lyric write."
+            );
+            verify_tag(reread.id3v2(), &tag, write_options)?;
+            if reread.ape().filter(|tag| !tag.is_empty())
+                != ape.as_ref().filter(|tag| !tag.is_empty())
+                || reread.id3v1() != audio.id3v1()
+            {
+                anyhow::bail!("Secondary MP3 tags changed during the lyric write.");
+            }
         }
-
-        tag.remove_key(&ItemKey::Lyrics);
-        let unknown_lyric_keys: Vec<ItemKey> = tag
-            .items()
-            .filter_map(|item| match item.key() {
-                ItemKey::Unknown(k) if is_extra_lyric_key(k.as_str()) => {
-                    Some(ItemKey::Unknown(k.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        for uk in unknown_lyric_keys {
-            tag.remove_key(&uk);
+        AudioFormat::Flac => {
+            let audio = FlacFile::read_from(&mut File::open(target_path)?, options)?;
+            let mut tag = audio.vorbis_comments().cloned().unwrap_or_default();
+            edit_vorbis_lyrics(&mut tag, lyrics, remove_extra_lyric_tags);
+            for (picture, info) in audio.pictures() {
+                tag.insert_picture(picture.clone(), Some(*info))?;
+            }
+            ensure_flac_end_padding(target_path)?;
+            tag.save_to_path(target_path, write_options)?;
+            let reread = FlacFile::read_from(&mut File::open(target_path)?, options)?;
+            let mut verified = reread.vorbis_comments().cloned().unwrap_or_default();
+            for (picture, info) in reread.pictures() {
+                verified.insert_picture(picture.clone(), Some(*info))?;
+            }
+            verify_tag(Some(&verified), &tag, write_options)?;
         }
-
-        if tag.tag_type() == primary_type && !trimmed.is_empty() {
-            tag.insert(TagItem::new(
-                ItemKey::Lyrics,
-                ItemValue::Text(trimmed.to_string()),
-            ));
-        }
-        for extra in preserved_extra_lyrics {
-            tag.push(extra);
+        AudioFormat::Opus => {
+            let audio = OpusFile::read_from(&mut File::open(target_path)?, options)?;
+            let mut tag = audio.vorbis_comments().clone();
+            edit_vorbis_lyrics(&mut tag, lyrics, remove_extra_lyric_tags);
+            tag.save_to_path(target_path, write_options)?;
+            let reread = OpusFile::read_from(&mut File::open(target_path)?, options)?;
+            verify_tag(Some(reread.vorbis_comments()), &tag, write_options)?;
         }
     }
+    Ok(())
+}
 
-    tagged.save_to_path(target_path, WriteOptions::default())?;
+fn edit_vorbis_lyrics(tag: &mut VorbisComments, lyrics: &str, remove_extras: bool) {
+    let mut secondary_values = Vec::new();
+    if remove_extras {
+        let keys: Vec<_> = tag
+            .items()
+            .filter(|(key, _)| is_extra_lyric_key(key))
+            .map(|(key, _)| key.to_string())
+            .collect();
+        for key in keys {
+            drop(tag.remove(&key));
+        }
+    } else {
+        secondary_values = tag.remove("LYRICS").skip(1).collect();
+    }
+    if !lyrics.is_empty() {
+        tag.push("LYRICS".to_string(), lyrics.to_string());
+    }
+    for value in secondary_values {
+        tag.push("LYRICS".to_string(), value);
+    }
+}
+
+fn edit_id3_lyrics(tag: &mut Id3v2Tag, lyrics: &str, remove_extras: bool) {
+    let is_primary = |frame: &Frame<'_>| {
+        matches!(frame, Frame::UnsynchronizedText(text)
+        if text.language == UNKNOWN_LANGUAGE && text.description.is_empty())
+    };
+    let primary = (&*tag).into_iter().position(is_primary).or_else(|| {
+        (&*tag)
+            .into_iter()
+            .position(|frame| matches!(frame, Frame::UnsynchronizedText(_)))
+    });
+    let mut index = 0;
+    tag.retain(|frame| {
+        let keep = Some(index) != primary
+            && !(remove_extras
+                && match frame {
+                    Frame::UserText(text) => is_extra_lyric_key(&text.description),
+                    _ => matches!(frame.id_str(), "USLT" | "SYLT"),
+                });
+        index += 1;
+        keep
+    });
+    if !lyrics.is_empty() {
+        tag.insert(Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
+            TextEncoding::UTF8,
+            UNKNOWN_LANGUAGE,
+            String::new(),
+            lyrics.to_string(),
+        )));
+    }
+}
+
+fn verify_tag<T: TagExt>(
+    actual: Option<&T>,
+    expected: &T,
+    options: WriteOptions,
+) -> anyhow::Result<()>
+where
+    T::Err: Into<anyhow::Error>,
+{
+    let mut expected_bytes = Vec::new();
+    let mut actual_bytes = Vec::new();
+    if !expected.is_empty() {
+        expected
+            .dump_to(&mut expected_bytes, options)
+            .map_err(Into::into)?;
+    }
+    if let Some(actual) = actual.filter(|tag| !tag.is_empty()) {
+        actual
+            .dump_to(&mut actual_bytes, options)
+            .map_err(Into::into)?;
+    }
+    anyhow::ensure!(
+        actual_bytes == expected_bytes,
+        "Native tag verification failed after writing lyrics."
+    );
     Ok(())
 }
 

@@ -11,7 +11,7 @@ use crate::types::{AppSettings, ProviderId, SecretKeyName};
 
 use super::webview_session::{
     build_isolated_webview_window, clear_isolated_webview_profile, profile_dir,
-    run_webview_cookie_session, IsolatedWindowConfig, WebviewSessionSpec,
+    profile_identifier, run_webview_cookie_session, IsolatedWindowConfig, WebviewSessionSpec,
 };
 pub use super::webview_session::CookiePair;
 
@@ -85,7 +85,7 @@ pub async fn mark_and_clear_ytm_webview(app: &AppHandle, user_data_dir: &Path) {
     .await;
 }
 
-/// Smoke helper verifying that the isolated WebView2 sign-in window opens cleanly alongside `main`.
+/// Smoke helper verifying that the isolated system-webview sign-in window opens cleanly alongside `main`.
 pub async fn verify_ytm_login_webview_creation(app: &AppHandle, user_data_dir: &Path) -> Result<(), String> {
     let ytm_dir = ytm_webview_data_dir(user_data_dir);
     std::fs::create_dir_all(&ytm_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
@@ -100,6 +100,7 @@ pub async fn verify_ytm_login_webview_creation(app: &AppHandle, user_data_dir: &
                 label: YTM_LOGIN_LABEL,
                 title: "Sign in to YouTube Music",
                 profile_path: &ytm_dir,
+                profile_id: profile_identifier(YTM_PROFILE_DIR),
                 url: blank,
                 width: 480.0,
                 height: 720.0,
@@ -117,11 +118,11 @@ pub async fn verify_ytm_login_webview_creation(app: &AppHandle, user_data_dir: &
     })
     .map_err(|e| format!("run_on_main_thread failed: {e}"))?;
     rx.await
-        .map_err(|_| "WebView2 verification channel closed".to_string())?
+        .map_err(|_| "Sign-in webview verification channel closed".to_string())?
 }
 
-/// Opens a native Microsoft Edge WebView2 sign-in window (`accounts.google.com` -> `music.youtube.com`)
-/// in its own WebView2 data directory without remote debugging or User-Agent spoofing, reading
+/// Opens a native system-webview sign-in window (`accounts.google.com` -> `music.youtube.com`)
+/// in its own isolated profile without remote debugging or User-Agent spoofing, reading
 /// authenticated `.youtube.com` cookies on the UI thread upon landing on `music.youtube.com`.
 pub async fn sign_in_via_webview(app: &AppHandle, state: &Arc<AppState>) -> Result<(bool, AppSettings), String> {
     let previous_cookies = state.secrets_store.get_resolved().yt_music_cookies;

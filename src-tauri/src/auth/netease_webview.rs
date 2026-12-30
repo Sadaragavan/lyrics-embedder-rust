@@ -100,8 +100,8 @@ pub async fn mark_and_clear_netease_webview(app: &AppHandle, user_data_dir: &Pat
     .await;
 }
 
-/// Opens a native 960x720 Edge WebView2 sign-in window (`music.163.com/#/login`) in its own
-/// isolated data directory, capturing the `HttpOnly` `MUSIC_U` cookie via UI-thread WebView2
+/// Opens a native 960x720 system-webview sign-in window (`music.163.com/#/login`) in its own
+/// isolated profile, capturing the `HttpOnly` `MUSIC_U` cookie via UI-thread
 /// cookie reads once login completes.
 pub async fn sign_in_netease_via_webview(
     app: &AppHandle,

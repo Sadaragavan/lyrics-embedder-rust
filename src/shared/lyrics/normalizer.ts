@@ -214,8 +214,8 @@ export function normalizeLyrics(
   const lines: LyricLine[] = [];
 
   for (const bucket of sortedBuckets) {
-    const nonEmpty = bucket.entries.filter((e) => e.text.length > 0);
-    if (nonEmpty.length === 0) {
+    const entries = bucket.entries;
+    if (entries.length === 0) {
       lines.push({
         timeMs: bucket.timeMs,
         texts: [''],
@@ -224,16 +224,14 @@ export function normalizeLyrics(
       continue;
     }
 
-    const hasAnyExplicitRole = nonEmpty.some((e) => e.role !== undefined);
-    const texts = nonEmpty.map((e) => e.text);
-    const roles: LyricLayerRole[] = hasAnyExplicitRole
-      ? nonEmpty.map((e, idx) => e.role ?? defaultRoleForIndex(idx))
-      : nonEmpty.map((_, idx) => defaultRoleForIndex(idx));
+    const hasAnyExplicitRole = entries.some((e) => e.role !== undefined);
+    const texts = entries.map((e) => e.text);
+    const roles = entries.map((e, idx) => e.role ?? defaultRoleForIndex(idx));
 
     const ordered = reorderByRolePriority(texts, roles);
     const unconfirmed = hasAnyExplicitRole
-      ? nonEmpty.some((e) => e.unconfirmed === true)
-      : nonEmpty.length > 1;
+      ? entries.some((e) => e.unconfirmed === true)
+      : entries.length > 1;
 
     lines.push({
       timeMs: bucket.timeMs,
@@ -298,25 +296,16 @@ export function serializeLyrics(
   options?: LyricSerializeOptions,
 ): string {
   const normalized = normalizeLyrics(doc, options);
-  if (normalized.type === 'empty') {
-    return '';
-  }
-
-  if (normalized.type === 'plain') {
-    const outLines: string[] = [];
+  const out = normalized.metadata.map(({ key, value }) => `[${key}:${value}]`);
+  if (normalized.type === 'empty' || normalized.type === 'plain') {
     for (const line of normalized.lines) {
       const roles = getEffectiveLineRoles(line);
       const ordered = reorderByRolePriority(line.texts, roles);
       for (const text of ordered.texts) {
-        outLines.push(text);
+        out.push(text);
       }
     }
-    return outLines.join('\n');
-  }
-
-  const out: string[] = [];
-  for (const tag of normalized.metadata) {
-    out.push(`[${tag.key}:${tag.value}]`);
+    return out.join('\n');
   }
 
   for (const line of normalized.lines) {

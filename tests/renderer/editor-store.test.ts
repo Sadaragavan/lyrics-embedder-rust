@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseLyrics } from '../../src/shared/lyrics';
-import type { TrackInfo } from '../../src/shared/types';
+import type { LyricLayerRole, SaveTrackOutcome, TrackInfo } from '../../src/shared/types';
 import {
   buildTrackSessionPreview,
   editorStore,
   ensureTrackEditorSession,
+  hydrateEditorDrafts,
   normalizeTrackSession,
   redoTrackEdit,
   revertTrackDraft,
@@ -13,6 +14,7 @@ import {
   updateTrackLyrics,
 } from '../../src/renderer/src/stores/editorStore';
 import { setTestElectronApi } from '../../src/renderer/src/services/electronBridge';
+import { draftAutosaver } from '../../src/renderer/src/services/draftAutosaver';
 import { createMockElectronApi } from './mockElectronApi';
 
 function makeTrack(): TrackInfo {
@@ -51,6 +53,8 @@ function makeTrack(): TrackInfo {
 
 describe('editorStore undo/redo, normalize, save, and revert', () => {
   afterEach(() => {
+    vi.useRealTimers();
+    draftAutosaver.cancelTrack(makeTrack().id);
     editorStore.setState({
       sessionsByTrackId: {},
       draftsByTrackId: {},
@@ -124,5 +128,58 @@ describe('editorStore undo/redo, normalize, save, and revert', () => {
 
     const caughtUp = { ...again, activeLyrics: parseLyrics('[00:02.00]My edit') };
     expect(ensureTrackEditorSession(caughtUp).dirty).toBe(false);
+  });
+
+  it('autosaves undo and redo of a role-only edit and restores the draft roles', async () => {
+    vi.useFakeTimers();
+    const raw = '[00:01.00]Original\n[00:01.00]Second layer';
+    const track = { ...makeTrack(), activeLyrics: parseLyrics(raw) };
+    const api = createMockElectronApi();
+    setTestElectronApi(api);
+    const roles: LyricLayerRole[][] = [['primary', 'romanization']];
+    updateTrackLyrics(track, raw, { lineRoles: roles });
+    expect(ensureTrackEditorSession(track).dirty).toBe(true);
+    await vi.advanceTimersByTimeAsync(650);
+    expect(api.saveDraft).toHaveBeenLastCalledWith(expect.objectContaining({ rawText: raw }), roles);
+
+    expect(undoTrackEdit(track.id)).toBe(true);
+    await vi.advanceTimersByTimeAsync(650);
+    expect(api.deleteDraft).toHaveBeenCalledWith(track.id);
+    expect(redoTrackEdit(track.id)).toBe(true);
+    await vi.advanceTimersByTimeAsync(650);
+    expect(api.saveDraft).toHaveBeenCalledTimes(2);
+
+    const { draftsByTrackId } = editorStore.getState();
+    hydrateEditorDrafts(draftsByTrackId, [track], { [track.id]: roles });
+    const recovered = ensureTrackEditorSession(track);
+    expect(recovered.lineRoles).toEqual(roles);
+    expect(recovered.dirty).toBe(true);
+  });
+
+  it('keeps edits and undo history made while a save is in flight', async () => {
+    const track = makeTrack();
+    const saved = '[00:01.00]Saved snapshot';
+    const newer = '[00:01.00]Newer edit';
+    let finishSave!: (value: SaveTrackOutcome) => void;
+    const api = createMockElectronApi({
+      saveTrackLyrics: vi.fn(() => new Promise<SaveTrackOutcome>((resolve) => { finishSave = resolve; })),
+    });
+    setTestElectronApi(api);
+    updateTrackLyrics(track, saved);
+    const saving = saveTrackLyricsSession(track);
+    await vi.waitFor(() => expect(api.saveTrackLyrics).toHaveBeenCalled());
+    updateTrackLyrics(track, newer);
+    const updatedTrack = { ...track, activeLyrics: parseLyrics(saved) };
+    finishSave({
+      result: { ok: true, filePath: track.filePath, sidecarLrcPath: null, wroteEmbedded: true, wroteSidecar: false, verifiedType: 'synced' },
+      updatedTrack,
+    });
+    expect(await saving).toBe(true);
+    expect(ensureTrackEditorSession(updatedTrack)).toMatchObject({ rawText: newer, dirty: true });
+    expect(api.saveDraft).toHaveBeenLastCalledWith(expect.objectContaining({ rawText: newer }), [['primary']]);
+    expect(undoTrackEdit(track.id)).toBe(true);
+    expect(ensureTrackEditorSession(updatedTrack)).toMatchObject({ rawText: saved, dirty: false });
+    expect(undoTrackEdit(track.id)).toBe(true);
+    expect(ensureTrackEditorSession(updatedTrack).rawText).toContain('Line one');
   });
 });

@@ -51,7 +51,7 @@ pub async fn run_ai_transform(
     });
 
     let raw = http
-        .post_json(
+        .post_json_checked(
             &endpoint,
             &body,
             &[("Authorization", &format!("Bearer {api_key}"))],

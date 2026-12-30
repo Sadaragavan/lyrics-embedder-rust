@@ -107,6 +107,7 @@ export interface LibraryStatePayload {
   settings: AppSettings;
   drafts: Record<string, DraftEntry>;
   draftRoles?: Record<string, LyricLayerRole[][]>;
+  draftWarning?: string;
 }
 
 export interface LibraryScanStats {

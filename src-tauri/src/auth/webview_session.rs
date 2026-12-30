@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
@@ -43,6 +44,39 @@ pub fn profile_dir(user_data_dir: &Path, profile_dir_name: &str) -> PathBuf {
     user_data_dir.join(profile_dir_name)
 }
 
+/// Stable 16-byte webview profile identifier used where `data_directory` is unsupported (macOS WKWebView).
+pub fn profile_identifier(profile_dir_name: &str) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lyrics-embedder-4-webview-profile:");
+    hasher.update(profile_dir_name.as_bytes());
+    let digest = hasher.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_major_version(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_profile_isolation_supported() -> bool {
+    let Ok(output) = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(version) = String::from_utf8(output.stdout) else {
+        return false;
+    };
+    parse_macos_major_version(&version).is_some_and(|major| major >= 14)
+}
+
 pub async fn destroy_webview_window(app: &AppHandle, label: &str) {
     let (tx, rx) = oneshot::channel::<()>();
     let app2 = app.clone();
@@ -70,10 +104,23 @@ pub async fn clear_isolated_webview_profile(
     destroy_webview_window(app, label).await;
     let dir = profile_dir(user_data_dir, profile_dir_name);
     let marker = user_data_dir.join(clear_marker_name);
+    // On macOS below 14 WKWebView ignores profile identifiers, so the data store
+    // cannot be removed and the next sign-in falls back to clearing cookies.
+    #[cfg(target_os = "macos")]
+    let mut cleared = macos_profile_isolation_supported()
+        && app
+            .remove_profile(profile_identifier(profile_dir_name))
+            .await
+            .is_ok();
+    #[cfg(not(target_os = "macos"))]
+    let mut cleared = true;
     if dir.exists() && std::fs::remove_dir_all(&dir).is_err() {
-        let _ = std::fs::write(&marker, b"1");
-    } else {
+        cleared = false;
+    }
+    if cleared {
         let _ = std::fs::remove_file(&marker);
+    } else {
+        let _ = std::fs::write(&marker, b"1");
     }
 }
 
@@ -122,6 +169,7 @@ pub struct IsolatedWindowConfig<'a> {
     pub label: &'a str,
     pub title: &'a str,
     pub profile_path: &'a Path,
+    pub profile_id: [u8; 16],
     pub url: Url,
     pub width: f64,
     pub height: f64,
@@ -138,10 +186,8 @@ where
     F: Fn(WebviewWindow, tauri::webview::PageLoadPayload<'_>) + Send + Sync + 'static,
 {
     let popup_scope = cfg.log_scope.to_string();
-    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-    let mut builder = WebviewWindowBuilder::new(app, cfg.label, WebviewUrl::External(cfg.url))
+    let builder = WebviewWindowBuilder::new(app, cfg.label, WebviewUrl::External(cfg.url))
         .title(cfg.title)
-        .data_directory(cfg.profile_path.to_path_buf())
         .inner_size(cfg.width, cfg.height)
         .resizable(true)
         .center()
@@ -165,16 +211,40 @@ where
         })
         .on_page_load(on_load);
 
+    // WKWebView does not support custom data directories, so macOS 14+ uses a
+    // stable WKWebsiteDataStore profile identifier instead (older releases fall
+    // back to the default store and cookie clearing).
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let _ = cfg.profile_path;
+        if macos_profile_isolation_supported() {
+            builder.profile_identifier(cfg.profile_id)
+        } else {
+            let _ = cfg.profile_id;
+            builder
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let builder = {
+        let _ = cfg.profile_id;
+        builder.data_directory(cfg.profile_path.to_path_buf())
+    };
+
     #[cfg(target_os = "windows")]
-    if let Some(args) = cfg.additional_browser_args_windows {
-        builder = builder.additional_browser_args(args);
-    }
+    let builder = if let Some(args) = cfg.additional_browser_args_windows {
+        builder.additional_browser_args(args)
+    } else {
+        builder
+    };
     #[cfg(not(target_os = "windows"))]
-    let _ = cfg.additional_browser_args_windows;
+    let builder = {
+        let _ = cfg.additional_browser_args_windows;
+        builder
+    };
 
     builder
         .build()
-        .map_err(|e| format!("Failed creating WebView2 sign-in window: {e}"))
+        .map_err(|e| format!("Failed creating sign-in webview window: {e}"))
 }
 
 async fn read_cookies_via_main_thread<E>(
@@ -227,8 +297,8 @@ fn host_matches_trigger(host: &str, triggers: &[&str]) -> bool {
     })
 }
 
-/// Runs a complete isolated Edge WebView2 sign-in window with duplicate-call serialization,
-/// stale profile/cookie wiping, Win32 UI-thread cookie inspection, and clean cancellation.
+/// Runs a complete isolated system-webview sign-in window with duplicate-call serialization,
+/// stale profile/cookie wiping, UI-thread cookie inspection, and clean cancellation.
 pub async fn run_webview_cookie_session<E>(
     app: &AppHandle,
     user_data_dir: &Path,
@@ -244,14 +314,25 @@ where
     destroy_webview_window(app, spec.label).await;
 
     let prof_dir = profile_dir(user_data_dir, spec.profile_dir_name);
+    let profile_id = profile_identifier(spec.profile_dir_name);
     let clear_marker = user_data_dir.join(spec.clear_marker_name);
     let mut needs_cookie_clear = spec.clear_profile_before_login || clear_marker.exists();
-    if needs_cookie_clear && (!prof_dir.exists() || std::fs::remove_dir_all(&prof_dir).is_ok()) {
-        let _ = std::fs::remove_file(&clear_marker);
-        needs_cookie_clear = false;
+    if needs_cookie_clear {
+        #[cfg(target_os = "macos")]
+        let cleared = {
+            let _ = std::fs::remove_dir_all(&prof_dir);
+            macos_profile_isolation_supported()
+                && app.remove_profile(profile_id).await.is_ok()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let cleared = !prof_dir.exists() || std::fs::remove_dir_all(&prof_dir).is_ok();
+        if cleared {
+            let _ = std::fs::remove_file(&clear_marker);
+            needs_cookie_clear = false;
+        }
     }
     std::fs::create_dir_all(&prof_dir)
-        .map_err(|e| format!("Failed creating WebView2 sign-in folder: {e}"))?;
+        .map_err(|e| format!("Failed creating sign-in webview folder: {e}"))?;
 
     let start_url_str = if needs_cookie_clear {
         spec.alternate_clear_url.unwrap_or(spec.start_url)
@@ -263,7 +344,7 @@ where
     logging::info(
         spec.log_scope,
         &format!(
-            "Opening WebView2 sign-in window (needs_cookie_clear={}, size={}x{}, dir={})",
+            "Opening sign-in webview (needs_cookie_clear={}, size={}x{}, dir={})",
             needs_cookie_clear,
             spec.width as i32,
             spec.height as i32,
@@ -356,6 +437,7 @@ where
                 label: build_label,
                 title: build_title,
                 profile_path: &prof_dir,
+                profile_id,
                 url: start_url,
                 width: build_w,
                 height: build_h,
@@ -374,7 +456,7 @@ where
         );
         match built {
             Ok(win) => {
-                logging::info(log_scope, "WebView2 sign-in window opened cleanly");
+                logging::info(log_scope, "Sign-in webview opened cleanly");
                 if needs_cookie_clear {
                     clear_domain_cookies_sync(&win, clear_domains);
                     let _ = std::fs::remove_file(&clear_marker);
@@ -395,7 +477,7 @@ where
                 let _ = build_tx.send(Ok(()));
             }
             Err(e) => {
-                logging::error(log_scope, &format!("WebView2 build error: {e}"));
+                logging::error(log_scope, &format!("Sign-in webview build error: {e}"));
                 let _ = build_tx.send(Err(e));
             }
         }

@@ -19,7 +19,7 @@ use crate::types::{
 };
 
 pub struct BatchService {
-    running: Mutex<bool>,
+    running: Mutex<()>,
     cancel_flag: Arc<AtomicBool>,
 }
 
@@ -32,7 +32,7 @@ impl Default for BatchService {
 impl BatchService {
     pub fn new() -> Self {
         Self {
-            running: Mutex::new(false),
+            running: Mutex::new(()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -56,14 +56,9 @@ impl BatchService {
     where
         F: Fn(BatchProgressUpdate) + Send + Sync,
     {
-        {
-            let mut lock = self.running.lock().await;
-            if *lock {
-                anyhow::bail!("A batch operation is already running.");
-            }
-            *lock = true;
-            self.cancel_flag.store(false, Ordering::SeqCst);
-        }
+        let _running = self.running.try_lock()
+            .map_err(|_| anyhow::anyhow!("A batch operation is already running."))?;
+        self.cancel_flag.store(false, Ordering::SeqCst);
 
         let blocked_fps: HashSet<String> = removed_store.fingerprints();
         let total = track_ids.len();
@@ -241,8 +236,6 @@ impl BatchService {
             current_file_name: None,
         });
 
-        let mut lock = self.running.lock().await;
-        *lock = false;
         Ok(results)
     }
 
@@ -257,14 +250,9 @@ impl BatchService {
         layer_records: &LayerRecordStore,
         unload_for_save: &UnloadForSaveFn,
     ) -> anyhow::Result<Vec<BatchSaveItemResult>> {
-        {
-            let mut lock = self.running.lock().await;
-            if *lock {
-                anyhow::bail!("A batch operation is already running.");
-            }
-            *lock = true;
-            self.cancel_flag.store(false, Ordering::SeqCst);
-        }
+        let _running = self.running.try_lock()
+            .map_err(|_| anyhow::anyhow!("A batch operation is already running."))?;
+        self.cancel_flag.store(false, Ordering::SeqCst);
 
         let mut out = Vec::with_capacity(items.len());
         for item in items {
@@ -311,6 +299,7 @@ impl BatchService {
                     remove_extra_lyric_tags: settings.remove_extra_lyric_tags,
                     create_backup: settings.create_backup_on_write,
                     line_roles: item.line_roles,
+                    preserve_draft: true,
                 },
                 allowed_folders,
                 settings,
@@ -341,8 +330,6 @@ impl BatchService {
             });
         }
 
-        let mut lock = self.running.lock().await;
-        *lock = false;
         Ok(out)
     }
 }

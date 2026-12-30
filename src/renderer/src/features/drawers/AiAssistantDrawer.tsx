@@ -33,7 +33,12 @@ export function AiAssistantDrawer({ track }: AiAssistantDrawerProps) {
     settings.aiConfig.targetLanguage || 'English',
   );
   const [loading, setLoading] = useState(false);
-  const [previewRaw, setPreviewRaw] = useState<string>('');
+  const [preview, setPreview] = useState<{
+    trackId: string;
+    raw: string;
+    mode: AiTransformMode;
+    language: string;
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
 
   if (activeDrawer !== 'ai') {
@@ -41,16 +46,19 @@ export function AiAssistantDrawer({ track }: AiAssistantDrawerProps) {
   }
 
   const inputLines = buildAiTransformInputLines(session.document);
+  const trackPreview = preview?.trackId === track.id ? preview : null;
 
   const handleGenerate = async (): Promise<void> => {
     if (inputLines.length === 0) return;
     setLoading(true);
+    setPreview(null);
     setErrorMsg('');
+    const language = targetLanguage.trim() || 'English';
     try {
       const res = await getElectronApi().aiTransformLyrics({
         trackId: track.id,
         mode,
-        targetLanguage: mode === 'translate' ? targetLanguage.trim() || 'English' : undefined,
+        targetLanguage: mode === 'translate' ? language : undefined,
         lines: inputLines,
       });
 
@@ -63,7 +71,7 @@ export function AiAssistantDrawer({ track }: AiAssistantDrawerProps) {
         const ms = timedMap.get(item.index) ?? null;
         return ms !== null ? `${formatLrcTimestamp(ms)}${item.output}` : item.output;
       });
-      setPreviewRaw(outLines.join('\n'));
+      setPreview({ trackId: track.id, raw: outLines.join('\n'), mode, language });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(msg);
@@ -74,12 +82,12 @@ export function AiAssistantDrawer({ track }: AiAssistantDrawerProps) {
   };
 
   const handleOpenInWorkbench = (): void => {
-    if (!previewRaw.trim()) return;
+    if (!trackPreview?.raw.trim()) return;
     openAlignmentWorkbench({
       trackId: track.id,
-      targetRole: mode === 'romanize' ? 'romanization' : 'translation',
-      incomingRaw: previewRaw,
-      incomingLabel: `AI ${mode === 'romanize' ? 'Romanization' : `Translation (${targetLanguage})`}`,
+      targetRole: trackPreview.mode === 'romanize' ? 'romanization' : 'translation',
+      incomingRaw: trackPreview.raw,
+      incomingLabel: `AI ${trackPreview.mode === 'romanize' ? 'Romanization' : `Translation (${trackPreview.language})`}`,
       returnToDiscover: false,
     });
   };
@@ -172,13 +180,13 @@ export function AiAssistantDrawer({ track }: AiAssistantDrawerProps) {
           </div>
         )}
 
-        {previewRaw && (
+        {trackPreview?.raw && (
           <div className="space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
               Preview Output
             </div>
             <pre className="max-h-60 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5 font-mono text-[11px] text-[var(--text-primary)] whitespace-pre-wrap">
-              {previewRaw}
+              {trackPreview.raw}
             </pre>
             <button
               type="button"

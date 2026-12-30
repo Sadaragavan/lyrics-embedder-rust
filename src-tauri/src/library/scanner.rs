@@ -8,10 +8,10 @@ use crate::audio::path_auth::{
     is_temp_artifact_name, normalize_path_for_compare,
 };
 use crate::audio::taglib_handler::read_audio_tags;
-use crate::lyrics::{attach_line_roles, parse_lyrics};
+use crate::lyrics::{parse_lyrics, parse_lyrics_with_roles};
 use crate::persistence::LayerRecordStore;
 use crate::types::{
-    AudioFormat, LibraryScanStats, LyricDocument, LyricSourceKind, LyricStatusBadge, LyricType,
+    AudioFormat, LibraryScanStats, LyricDocument, LyricSourceKind, LyricStatusBadge,
     TrackInfo,
 };
 
@@ -69,79 +69,28 @@ pub fn build_track_info(
         None
     };
 
-    let embedded_nonempty = tag_res
-        .embedded_lyrics_raw
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    let sidecar_nonempty = sidecar_raw.as_deref().is_some_and(|s| !s.trim().is_empty());
-
-    let embedded_doc = tag_res
-        .embedded_lyrics_raw
-        .as_deref()
-        .map(parse_lyrics)
-        .unwrap_or_else(|| parse_lyrics(""));
-    let sidecar_doc = sidecar_raw
-        .as_deref()
-        .map(parse_lyrics)
-        .unwrap_or_else(|| parse_lyrics(""));
-
-    let (chosen_raw, base_doc, source) = if tag_res.format == AudioFormat::Wav {
-        let src = if sidecar_nonempty {
-            LyricSourceKind::Sidecar
-        } else {
-            LyricSourceKind::None
-        };
-        (sidecar_raw.clone().unwrap_or_default(), sidecar_doc, src)
-    } else if embedded_nonempty && sidecar_nonempty {
-        // Choose higher lyric precision (word > synced > plain); prefer embedded on tie.
-        if sidecar_doc.lyric_type > embedded_doc.lyric_type {
-            (
-                sidecar_raw.clone().unwrap_or_default(),
-                sidecar_doc,
-                LyricSourceKind::Both,
-            )
-        } else {
-            (
-                tag_res.embedded_lyrics_raw.clone().unwrap_or_default(),
-                embedded_doc,
-                LyricSourceKind::Both,
-            )
-        }
-    } else if embedded_nonempty {
-        (
-            tag_res.embedded_lyrics_raw.clone().unwrap_or_default(),
-            embedded_doc,
-            LyricSourceKind::Embedded,
-        )
-    } else if sidecar_nonempty {
-        (
-            sidecar_raw.clone().unwrap_or_default(),
-            sidecar_doc,
-            LyricSourceKind::Sidecar,
-        )
-    } else {
-        (
-            String::new(),
-            LyricDocument {
-                lyric_type: LyricType::Empty,
-                lines: Vec::new(),
-                metadata: Vec::new(),
-                offset_applied_ms: 0,
-            },
-            LyricSourceKind::None,
-        )
+    let embedded_raw = tag_res.embedded_lyrics_raw.as_deref().unwrap_or_default();
+    let sidecar_text = sidecar_raw.as_deref().unwrap_or_default();
+    let embedded_nonempty = !embedded_raw.trim().is_empty();
+    let sidecar_nonempty = !sidecar_text.trim().is_empty();
+    let source = match (embedded_nonempty, sidecar_nonempty) {
+        (true, true) => LyricSourceKind::Both,
+        (true, false) => LyricSourceKind::Embedded,
+        (false, true) => LyricSourceKind::Sidecar,
+        (false, false) => LyricSourceKind::None,
     };
+    let (chosen_raw, base_doc) = choose_lyrics(tag_res.format, embedded_raw, sidecar_text);
 
     let fp_str = file_path.to_string_lossy().to_string();
     let (saved_roles, role_status) = if base_doc.lines.is_empty() {
         (None, None)
     } else {
-        let (r, st) = layer_records.resolve_for_track(&fp_str, &chosen_raw, &base_doc);
+        let (r, st) = layer_records.resolve_for_track(&fp_str, chosen_raw, &base_doc);
         (r, Some(st))
     };
 
     let active_lyrics = if let Some(ref roles) = saved_roles {
-        attach_line_roles(&base_doc, roles)
+        parse_lyrics_with_roles(chosen_raw, roles)
     } else {
         base_doc
     };
@@ -186,6 +135,20 @@ pub fn build_track_info(
         youtube_match_confidence: existing.and_then(|e| e.youtube_match_confidence.clone()),
         youtube_match_confirmed: existing.and_then(|e| e.youtube_match_confirmed.clone()),
     })
+}
+
+pub(crate) fn choose_lyrics<'a>(format: AudioFormat, embedded: &'a str, sidecar: &'a str) -> (&'a str, LyricDocument) {
+    let sidecar_doc = parse_lyrics(sidecar);
+    if format == AudioFormat::Wav || embedded.trim().is_empty() {
+        return (sidecar, sidecar_doc);
+    }
+    let embedded_doc = parse_lyrics(embedded);
+    // Choose higher lyric precision (word > synced > plain); prefer embedded on tie.
+    if sidecar_doc.lyric_type > embedded_doc.lyric_type {
+        (sidecar, sidecar_doc)
+    } else {
+        (embedded, embedded_doc)
+    }
 }
 
 pub fn scan_library_folders(

@@ -7,7 +7,6 @@ import type {
   ProviderSearchCandidate,
   TrackInfo,
 } from '../../../../shared/types';
-import { draftAutosaver } from '../../services/draftAutosaver';
 import {
   openAlignmentWorkbench,
   updateTrackLyrics,
@@ -43,7 +42,6 @@ export function CandidateInspector({ track, candidate }: CandidateInspectorProps
       lineRoles: extractLineRoles(candidate.document),
       pushHistory: true,
     });
-    draftAutosaver.scheduleTrackSave(track.id);
     addToast('success', 'Replaced lyrics', candidate.attribution?.displayName ?? candidate.provider);
     setStudioMode('timeline');
   };

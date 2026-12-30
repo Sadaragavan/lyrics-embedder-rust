@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::audio::path_auth::{compute_track_id, deduplicate_folders};
+use crate::audio::path_auth::{
+    compute_track_id, deduplicate_folders, normalize_path_for_compare,
+};
 use crate::audio::save_pipeline::{run_save_pipeline, SavePipelineInput, UnloadForSaveFn};
 use crate::auth::musixmatch_auth::{
     clear_musixmatch_webview_profile, fetch_and_save_musixmatch_token,
@@ -20,7 +22,7 @@ use crate::auth::netease_webview::{
 use crate::auth::webview_session::cancel_active_session;
 use crate::auth::ytmusic_webview::{mark_and_clear_ytm_webview, sign_in_via_webview};
 use crate::library::scanner::{build_track_info, scan_library_folders};
-use crate::lyrics::{attach_line_roles, parse_lyrics};
+use crate::lyrics::{parse_lyrics, parse_lyrics_with_roles};
 use crate::persistence::settings_store::{create_default_settings, sanitize_settings};
 use crate::providers::orchestrator::{
     merge_retry_result, run_single_provider, search_track_with_priority, OrchestratorConfig,
@@ -164,13 +166,25 @@ pub async fn get_library_state(state: State<'_, Arc<AppState>>) -> Result<crate:
         (g.folders.clone(), g.tracks.clone())
     };
     let settings = state.effective_settings();
-    let drafts = state.drafts_store.load();
+    let (stored_drafts, draft_warning) = match state.drafts_store.load() {
+        Ok(drafts) => (drafts, None),
+        Err(_) => (HashMap::new(), Some("The draft store could not be opened. Existing draft data was kept.".to_string())),
+    };
+    let mut drafts = HashMap::new();
+    let mut draft_roles = HashMap::new();
+    for (id, draft) in stored_drafts {
+        if let Some(roles) = draft.line_roles {
+            draft_roles.insert(id.clone(), roles);
+        }
+        drafts.insert(id, draft.entry);
+    }
     Ok(crate::types::LibraryStatePayload {
         folders,
         tracks,
         settings,
         drafts,
-        draft_roles: None,
+        draft_roles: Some(draft_roles),
+        draft_warning,
     })
 }
 
@@ -239,14 +253,14 @@ pub async fn remove_folder(
     state: State<'_, Arc<AppState>>,
     folder_path: String,
 ) -> Result<crate::types::LibraryScanPayload, String> {
-    let target = folder_path.replace('/', "\\").to_ascii_lowercase();
+    let target = normalize_path_for_compare(Path::new(&folder_path));
     let (cur_folders, cur_tracks) = {
         let g = state.library.read().map_err(|_| "Lock error".to_string())?;
         (g.folders.clone(), g.tracks.clone())
     };
     let next_folders: Vec<String> = cur_folders
         .into_iter()
-        .filter(|f| f.replace('/', "\\").to_ascii_lowercase() != target)
+        .filter(|f| normalize_path_for_compare(Path::new(f)) != target)
         .collect();
     let (tracks, stats) = scan_library_folders(&next_folders, &cur_tracks, &state.layer_records, false);
     state
@@ -290,6 +304,7 @@ pub async fn save_track_lyrics(
     state: State<'_, Arc<AppState>>,
     req: SaveTrackLyricsInput,
 ) -> Result<SaveTrackOutcome, String> {
+    let _write = state.audio_writes.lock().await;
     let settings = state.effective_settings();
     let (folders, existing_tracks) = {
         let g = state.library.read().map_err(|_| "Lock error".to_string())?;
@@ -316,6 +331,7 @@ pub async fn save_track_lyrics(
                 .unwrap_or(settings.remove_extra_lyric_tags),
             create_backup: req.create_backup.unwrap_or(settings.create_backup_on_write),
             line_roles: req.line_roles,
+            preserve_draft: false,
         },
         &folders,
         &settings,
@@ -366,8 +382,7 @@ pub async fn confirm_layer_roles(
         .save_record(&track.file_path, &req.raw_lyrics, req.line_roles.clone())
         .map_err(|e| format!("{e}"))?;
 
-    let doc = parse_lyrics(&req.raw_lyrics);
-    track.active_lyrics = attach_line_roles(&doc, &req.line_roles);
+    track.active_lyrics = parse_lyrics_with_roles(&req.raw_lyrics, &req.line_roles);
     track.saved_line_roles = Some(req.line_roles);
     track.layer_role_status = Some(crate::types::LayerRoleResolutionStatus::Ok);
     state
@@ -531,17 +546,24 @@ pub async fn ai_transform_lyrics(
 
 #[tauri::command]
 pub async fn load_drafts(state: State<'_, Arc<AppState>>) -> Result<HashMap<String, DraftEntry>, String> {
-    Ok(state.drafts_store.load())
+    Ok(state.drafts_store.load().map_err(|e| e.to_string())?
+        .into_iter().map(|(id, draft)| (id, draft.entry)).collect())
 }
 
 #[tauri::command]
 pub async fn save_draft(
     state: State<'_, Arc<AppState>>,
     entry: DraftEntry,
+    line_roles: Option<Vec<Vec<LyricLayerRole>>>,
 ) -> Result<(), String> {
+    let g = state.library.read().map_err(|_| "Lock error".to_string())?;
+    let path = crate::audio::path_auth::authorize_audio_path(Path::new(&entry.file_path), &g.folders)?;
+    if compute_track_id(&path) != entry.track_id {
+        return Err("Draft track does not match its audio path.".to_string());
+    }
     state
         .drafts_store
-        .save_draft(entry)
+        .save_draft(entry, line_roles)
         .map_err(|e| format!("{e}"))
 }
 
@@ -716,6 +738,7 @@ pub async fn batch_save_lyrics(
     state: State<'_, Arc<AppState>>,
     items: Vec<BatchSaveTrackInput>,
 ) -> Result<Vec<BatchSaveItemResult>, String> {
+    let _write = state.audio_writes.lock().await;
     let (folders, tracks) = {
         let g = state.library.read().map_err(|_| "Lock error".to_string())?;
         (g.folders.clone(), g.tracks.clone())

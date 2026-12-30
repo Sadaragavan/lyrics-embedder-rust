@@ -16,10 +16,22 @@ pub fn is_temp_artifact_name(file_name: &str) -> bool {
         || lower.ends_with(".crdownload")
 }
 
+#[cfg(target_os = "windows")]
 pub fn normalize_path_for_compare(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
     stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn normalize_path_for_compare(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && s.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn compute_track_id(file_path: &Path) -> String {
@@ -70,13 +82,16 @@ pub fn authorize_audio_path(file_path: &Path, allowed_folders: &[String]) -> Res
         return Err("Target path is not a regular file.".to_string());
     }
 
-    let norm_file = normalize_path_for_compare(&real_file);
+    if real_file.file_name().and_then(|name| name.to_str()).is_none_or(is_temp_artifact_name)
+        || detect_audio_format(&real_file).is_none()
+    {
+        return Err("Resolved audio path has an unsupported or temporary file name.".to_string());
+    }
     for folder in allowed_folders {
         let Ok(real_folder) = fs::canonicalize(folder) else {
             continue;
         };
-        let norm_folder = normalize_path_for_compare(&real_folder);
-        if norm_file == norm_folder || norm_file.starts_with(&format!("{norm_folder}\\")) {
+        if real_folder.is_dir() && real_file.starts_with(&real_folder) {
             return Ok(real_file);
         }
     }

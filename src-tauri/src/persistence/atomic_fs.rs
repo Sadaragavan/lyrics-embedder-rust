@@ -22,13 +22,10 @@ pub fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> std::io::Result<(
         .unwrap_or_else(|| Path::new("."))
         .join(tmp_name);
 
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, target_path) {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = written.and_then(|_| fs::rename(&tmp_path, target_path)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }

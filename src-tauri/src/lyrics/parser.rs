@@ -6,9 +6,9 @@ use regex::Regex;
 use crate::types::{LrcMetadataTag, LyricDocument, LyricLayerRole, LyricLine, LyricType};
 
 static LINE_TS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]").unwrap());
+    LazyLock::new(|| Regex::new(r"^\[([0-9]{1,3}):([0-9]{2})(?:\.([0-9]{1,3}))?\]").unwrap());
 static WORD_TS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>").unwrap());
+    LazyLock::new(|| Regex::new(r"<([0-9]{1,3}):([0-9]{2})(?:\.([0-9]{1,3}))?>").unwrap());
 static META_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[([a-zA-Z]{2,12}):(.*)\]$").unwrap());
 static CREDIT_NOTE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -20,24 +20,24 @@ static CREDIT_NOTE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static KNOWN_LRC_META_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
-        "ti", "ar", "al", "au", "lr", "by", "re", "ve", "tool", "la", "id", "sign", "total",
-        "aa", "yr", "tn", "ds", "ge", "co", "isrc", "cp", "cm",
+        "ti", "ar", "al", "au", "lr", "by", "re", "ve", "tool", "la", "id", "sign", "total", "aa",
+        "yr", "tn", "ds", "ge", "co", "isrc", "cp", "cm",
     ])
 });
 
 pub fn parse_timestamp_ms(min_str: &str, sec_str: &str, frac_opt: Option<&str>) -> Option<i64> {
     let mins: i64 = min_str.parse().ok()?;
     let secs: i64 = sec_str.parse().ok()?;
-    if secs >= 60 {
+    if mins < 0 || !(0..60).contains(&secs) {
         return None;
     }
     let frac_ms = match frac_opt {
         None | Some("") => 0,
         Some(f) if f.len() == 1 => f.parse::<i64>().ok()? * 100,
         Some(f) if f.len() == 2 => f.parse::<i64>().ok()? * 10,
-        Some(f) => f[..3].parse::<i64>().ok()?,
+        Some(f) => f.get(..3)?.parse::<i64>().ok()?,
     };
-    Some(mins * 60_000 + secs * 1000 + frac_ms)
+    mins.checked_mul(60_000)?.checked_add(secs * 1000 + frac_ms)
 }
 
 pub fn format_timestamp_body(ms: i64) -> String {
@@ -77,20 +77,28 @@ pub fn contains_cjk_or_kana(text: &str) -> bool {
 }
 
 pub fn contains_cyrillic(text: &str) -> bool {
-    text.chars()
-        .any(|c| matches!(c as u32, 0x0400..=0x052F))
+    text.chars().any(|c| matches!(c as u32, 0x0400..=0x052F))
 }
 
-pub fn is_likely_romanized_line(line: &str, primary_text: &str) -> bool {
-    let clean = strip_word_timestamps(line).trim().to_string();
-    if clean.is_empty() || contains_cjk_or_kana(&clean) || contains_cyrillic(&clean) {
-        return false;
-    }
-    let has_latin = clean.chars().any(|c| c.is_ascii_alphabetic());
-    if !has_latin {
-        return false;
-    }
-    contains_cjk_or_kana(primary_text) || contains_cyrillic(primary_text)
+fn is_latin_line(line: &str) -> bool {
+    let clean = strip_word_timestamps(line);
+    !contains_cjk_or_kana(&clean)
+        && !contains_cyrillic(&clean)
+        && clean.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+static ROMAJI_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:ch|sh|ts|[bdfghjkmnprstwyz]y?|kk|pp|ss|tt|tch|ssh|tts)?[aeiouāēīōū]|n'?)+$")
+        .unwrap()
+});
+
+fn looks_like_romaji(text: &str) -> bool {
+    let clean = strip_word_timestamps(text).to_lowercase();
+    let mut words = clean
+        .split(|c: char| !c.is_alphabetic() && c != '\'')
+        .filter(|s| !s.is_empty());
+    words.next().is_some_and(|word| ROMAJI_WORD.is_match(word))
+        && words.all(|word| ROMAJI_WORD.is_match(word))
 }
 
 pub fn detect_line_roles(texts: &[String]) -> Vec<LyricLayerRole> {
@@ -101,21 +109,30 @@ pub fn detect_line_roles(texts: &[String]) -> Vec<LyricLayerRole> {
         return vec![LyricLayerRole::Primary];
     }
     let primary = &texts[0];
-    let mut roles = Vec::with_capacity(texts.len());
-    roles.push(LyricLayerRole::Primary);
-
-    let mut has_trans = false;
-    let mut has_roma = false;
-    for text in &texts[1..] {
-        if !has_roma && is_likely_romanized_line(text, primary) {
-            roles.push(LyricLayerRole::Romanization);
-            has_roma = true;
-        } else if !has_trans {
-            roles.push(LyricLayerRole::Translation);
-            has_trans = true;
-        } else {
-            roles.push(LyricLayerRole::Extra);
+    let mut roles = vec![LyricLayerRole::Extra; texts.len()];
+    roles[0] = LyricLayerRole::Primary;
+    let mut romanization = None;
+    if contains_cjk_or_kana(primary) || contains_cyrillic(primary) {
+        let latin: Vec<_> = (1..texts.len())
+            .filter(|&i| is_latin_line(&texts[i]))
+            .collect();
+        if latin.len() == 1 {
+            romanization = latin.first().copied();
+        } else if contains_cjk_or_kana(primary) {
+            let mut romaji = latin.into_iter().filter(|&i| looks_like_romaji(&texts[i]));
+            if let Some(index) = romaji.next() {
+                if romaji.next().is_none() {
+                    romanization = Some(index);
+                }
+            }
         }
+    }
+    // When multiple Latin-script layers are ambiguous, use the editor's canonical order.
+    if let Some(index) = (1..texts.len()).find(|&i| Some(i) != romanization) {
+        roles[index] = LyricLayerRole::Translation;
+    }
+    if let Some(index) = romanization.or((texts.len() > 2).then_some(2)) {
+        roles[index] = LyricLayerRole::Romanization;
     }
     roles
 }
@@ -144,14 +161,34 @@ pub fn shift_word_tags(text: &str, offset_ms: i64) -> String {
     }
     WORD_TS_RE
         .replace_all(text, |caps: &regex::Captures| {
-            let ms = parse_timestamp_ms(&caps[1], &caps[2], caps.get(3).map(|m| m.as_str()))
-                .unwrap_or(0);
-            format_word_timestamp((ms + offset_ms).max(0))
+            match parse_timestamp_ms(&caps[1], &caps[2], caps.get(3).map(|m| m.as_str())) {
+                Some(ms) => format_word_timestamp(ms.saturating_add(offset_ms)),
+                None => caps[0].to_string(),
+            }
         })
         .to_string()
 }
 
 pub fn parse_lyrics(raw: &str) -> LyricDocument {
+    parse_lyrics_with_roles(raw, &[])
+}
+
+pub fn parse_lyrics_with_roles(raw: &str, line_roles: &[Vec<LyricLayerRole>]) -> LyricDocument {
+    parse_with_role_order(raw, line_roles, true)
+}
+
+pub fn parse_lyrics_in_source_order(
+    raw: &str,
+    line_roles: &[Vec<LyricLayerRole>],
+) -> LyricDocument {
+    parse_with_role_order(raw, line_roles, false)
+}
+
+fn parse_with_role_order(
+    raw: &str,
+    line_roles: &[Vec<LyricLayerRole>],
+    canonical: bool,
+) -> LyricDocument {
     let normalized = raw
         .trim_start_matches('\u{FEFF}')
         .replace("\r\n", "\n")
@@ -159,13 +196,13 @@ pub fn parse_lyrics(raw: &str) -> LyricDocument {
 
     let mut offset_ms: i64 = 0;
     let mut metadata: Vec<LrcMetadataTag> = Vec::new();
-    let mut synced_groups: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let mut synced_entries = Vec::new();
     let mut plain_lines: Vec<String> = Vec::new();
-    let mut any_synced = false;
 
     for raw_line in normalized.split('\n') {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
+            plain_lines.push(String::new());
             continue;
         }
 
@@ -195,8 +232,12 @@ pub fn parse_lyrics(raw: &str) -> LyricDocument {
         let mut rest = trimmed;
         let mut timestamps: Vec<i64> = Vec::new();
         while let Some(caps) = LINE_TS_RE.captures(rest) {
-            if let Some(ms) = parse_timestamp_ms(&caps[1], &caps[2], caps.get(3).map(|m| m.as_str())) {
-                timestamps.push(ms);
+            if let Some(ms) =
+                parse_timestamp_ms(&caps[1], &caps[2], caps.get(3).map(|m| m.as_str()))
+            {
+                if !timestamps.contains(&ms) {
+                    timestamps.push(ms);
+                }
             }
             let end = caps.get(0).unwrap().end();
             rest = &rest[end..];
@@ -207,104 +248,116 @@ pub fn parse_lyrics(raw: &str) -> LyricDocument {
             continue;
         }
 
-        any_synced = true;
         let text = rest.trim_end().to_string();
         for ts in timestamps {
-            synced_groups.entry(ts).or_default().push(text.clone());
+            synced_entries.push((ts, text.clone()));
         }
     }
 
-    if any_synced {
+    if !synced_entries.is_empty() {
+        let mut synced_groups: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        for (ts, text) in synced_entries {
+            synced_groups
+                .entry(ts.saturating_sub(offset_ms).max(0))
+                .or_default()
+                .push(text);
+        }
         let mut lines: Vec<LyricLine> = Vec::new();
         let mut any_word = false;
-        for (ts, texts) in synced_groups {
-            let shifted_ts = (ts + offset_ms).max(0);
-            let shifted_texts: Vec<String> =
-                texts.into_iter().map(|t| shift_word_tags(&t, offset_ms)).collect();
+        for (index, (ts, texts)) in synced_groups.into_iter().enumerate() {
+            let shifted_texts: Vec<String> = texts
+                .into_iter()
+                .map(|t| shift_word_tags(&t, offset_ms.saturating_neg()))
+                .collect();
             if shifted_texts.iter().any(|t| has_word_timestamps(t)) {
                 any_word = true;
             }
-            let raw_roles = detect_line_roles(&shifted_texts);
-            let (ordered_texts, ordered_roles) = reorder_by_role_priority(&shifted_texts, &raw_roles);
+            let inferred;
+            let roles = if let Some(roles) = line_roles
+                .get(index)
+                .filter(|r| r.len() == shifted_texts.len())
+            {
+                roles
+            } else {
+                inferred = detect_line_roles(&shifted_texts);
+                &inferred
+            };
+            let (texts, roles) = if canonical {
+                reorder_by_role_priority(&shifted_texts, roles)
+            } else {
+                (shifted_texts, roles.clone())
+            };
             lines.push(LyricLine {
-                time_ms: Some(shifted_ts),
-                texts: ordered_texts,
-                roles: Some(ordered_roles),
+                time_ms: Some(ts),
+                texts,
+                roles: Some(roles),
                 unconfirmed: None,
             });
         }
         return LyricDocument {
-            lyric_type: if any_word { LyricType::Word } else { LyricType::Synced },
+            lyric_type: if any_word {
+                LyricType::Word
+            } else {
+                LyricType::Synced
+            },
             lines,
             metadata,
             offset_applied_ms: offset_ms,
         };
     }
 
-    if plain_lines.is_empty() {
+    let Some(first) = plain_lines.iter().position(|line| !line.is_empty()) else {
         return LyricDocument {
             lyric_type: LyricType::Empty,
             lines: Vec::new(),
             metadata,
             offset_applied_ms: 0,
         };
-    }
+    };
+    let last = plain_lines
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .unwrap_or(first);
+    let plain_lines = &plain_lines[first..=last];
 
     let any_word_plain = plain_lines.iter().any(|l| has_word_timestamps(l));
     let lines = plain_lines
-        .into_iter()
-        .map(|l| LyricLine {
+        .iter()
+        .enumerate()
+        .map(|(index, l)| LyricLine {
             time_ms: None,
-            texts: vec![l],
-            roles: Some(vec![LyricLayerRole::Primary]),
+            texts: vec![l.clone()],
+            roles: Some(
+                line_roles
+                    .get(index)
+                    .filter(|roles| roles.len() == 1)
+                    .cloned()
+                    .unwrap_or_else(|| vec![LyricLayerRole::Primary]),
+            ),
             unconfirmed: None,
         })
         .collect();
 
     LyricDocument {
-        lyric_type: if any_word_plain { LyricType::Word } else { LyricType::Plain },
+        lyric_type: if any_word_plain {
+            LyricType::Word
+        } else {
+            LyricType::Plain
+        },
         lines,
         metadata,
         offset_applied_ms: 0,
     }
 }
 
-pub fn attach_line_roles(doc: &LyricDocument, matrix: &[Vec<LyricLayerRole>]) -> LyricDocument {
-    let lines = doc
-        .lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let mut roles = matrix
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| line.roles.clone().unwrap_or_else(|| detect_line_roles(&line.texts)));
-            while roles.len() < line.texts.len() {
-                roles.push(LyricLayerRole::Extra);
-            }
-            roles.truncate(line.texts.len());
-            let (ordered_texts, ordered_roles) = reorder_by_role_priority(&line.texts, &roles);
-            LyricLine {
-                time_ms: line.time_ms,
-                texts: ordered_texts,
-                roles: Some(ordered_roles),
-                unconfirmed: line.unconfirmed,
-            }
-        })
-        .collect();
-
-    LyricDocument {
-        lyric_type: doc.lyric_type,
-        lines,
-        metadata: doc.metadata.clone(),
-        offset_applied_ms: doc.offset_applied_ms,
-    }
-}
-
 pub fn extract_line_roles(doc: &LyricDocument) -> Vec<Vec<LyricLayerRole>> {
     doc.lines
         .iter()
-        .map(|l| l.roles.clone().unwrap_or_else(|| detect_line_roles(&l.texts)))
+        .map(|l| {
+            l.roles
+                .clone()
+                .unwrap_or_else(|| detect_line_roles(&l.texts))
+        })
         .collect()
 }
 
@@ -340,9 +393,7 @@ pub fn serialize_lyrics(doc: &LyricDocument, keep_word_timestamps: bool) -> Stri
             match line.time_ms {
                 Some(ms) => out.push(format!("{}{}", format_lrc_timestamp(ms), cleaned)),
                 None => {
-                    if !cleaned.is_empty() {
-                        out.push(cleaned.to_string());
-                    }
+                    out.push(cleaned.to_string());
                 }
             }
         }

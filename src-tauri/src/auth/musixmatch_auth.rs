@@ -450,7 +450,7 @@ pub async fn sign_in_musixmatch_via_webview(
     logging::info(
         "mxm-auth",
         &format!(
-            "Captured Musixmatch usertoken via WebView2 (app_id={}, value redacted)",
+            "Captured Musixmatch usertoken via system webview (app_id={}, value redacted)",
             session.app_id
         ),
     );

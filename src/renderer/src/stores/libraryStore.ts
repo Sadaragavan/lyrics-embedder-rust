@@ -192,6 +192,7 @@ export async function bootstrapRendererState(): Promise<{
 }> {
   libraryStore.setState((s) => ({ ...s, loading: true }));
   const state = await getElectronApi().getLibraryState();
+  if (state.draftWarning) addToast('warning', 'Drafts could not be loaded', state.draftWarning);
   setSettingsSnapshot(state.settings);
   if (state.settings.ytMusicShowSignInPrompt && !state.settings.hasYtMusicCookies) {
     setYtmPromptOpen(true);
