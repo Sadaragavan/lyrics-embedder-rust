@@ -354,7 +354,7 @@ export function SettingsWorkspace() {
                 }
                 className="accent-[var(--accent)]"
               />
-              <span>Create .bak backups before modifying audio tags</span>
+              <span>Create .bak backups before modifying audio tags (always on for MP3)</span>
             </label>
 
             <label className="flex items-center gap-2">

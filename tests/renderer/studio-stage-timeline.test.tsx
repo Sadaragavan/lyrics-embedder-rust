@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { parseLyrics } from '../../src/shared/lyrics';
 import type { TrackInfo } from '../../src/shared/types';
@@ -8,7 +8,7 @@ import { SyncedStage } from '../../src/renderer/src/features/studio/SyncedStage'
 import { TimelineGrid } from '../../src/renderer/src/features/studio/TimelineGrid';
 import { RawLrcEditor } from '../../src/renderer/src/features/studio/RawLrcEditor';
 import { setTestElectronApi } from '../../src/renderer/src/services/electronBridge';
-import { editorStore, ensureTrackEditorSession } from '../../src/renderer/src/stores/editorStore';
+import { editorStore, ensureTrackEditorSession, undoTrackEdit } from '../../src/renderer/src/stores/editorStore';
 import { playerStore } from '../../src/renderer/src/stores/playerStore';
 import { setSettingsSnapshot, uiStore } from '../../src/renderer/src/stores/uiStore';
 import { createMockElectronApi, makeRendererDefaultSettings } from './mockElectronApi';
@@ -166,6 +166,44 @@ describe('M5a Studio: SyncedStage, LookPopover, TimelineGrid, RawLrcEditor, Trac
     // Clicking Word timings button opens inline word timing inspector.
     await user.click(screen.getByRole('button', { name: 'Word timings line 1' }));
     expect(screen.getByTestId('word-timing-inspector')).toBeDefined();
+  });
+
+  it('deletes a cleared timed row with its layers, including the last timed row', async () => {
+    setTestElectronApi(createMockElectronApi());
+    const track = makeMultiLayerTrack();
+    ensureTrackEditorSession(track);
+    const user = userEvent.setup();
+    render(<TimelineGrid track={track} />);
+
+    for (const remaining of [2, 1, 0]) {
+      await user.clear(screen.getByLabelText('Timestamp line 1'));
+      await user.tab();
+      const session = ensureTrackEditorSession(track);
+      expect(session.document.lines).toHaveLength(remaining);
+      expect(session.rawText).not.toContain('Bonjour');
+      expect(session.rawText).not.toContain('haro warudo');
+    }
+    expect(ensureTrackEditorSession(track).rawText).toBe('');
+    act(() => { undoTrackEdit(track.id); });
+    expect(ensureTrackEditorSession(track).document.lines.map((line) => line.timeMs)).toEqual([8000]);
+  });
+
+  it('keeps untimed lyrics when an already blank timestamp loses focus', async () => {
+    setTestElectronApi(createMockElectronApi());
+    const raw = 'First line\nSecond line';
+    const track = {
+      ...makeMultiLayerTrack(),
+      embeddedLyricsRaw: raw,
+      activeLyrics: parseLyrics(raw),
+      savedLineRoles: undefined,
+    };
+    ensureTrackEditorSession(track);
+    const user = userEvent.setup();
+    render(<TimelineGrid track={track} />);
+    await user.click(screen.getByLabelText('Timestamp line 1'));
+    await user.tab();
+    expect(ensureTrackEditorSession(track).rawText).toBe(raw);
+    expect(ensureTrackEditorSession(track).dirty).toBe(false);
   });
 
   it('updates RawLrcEditor and triggers saveTrackLyrics from TrackHeader', async () => {

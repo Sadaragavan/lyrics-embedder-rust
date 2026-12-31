@@ -4,12 +4,12 @@ use std::path::Path;
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::flac::FlacFile;
-use lofty::id3::v2::{Frame, Id3v2Tag, Id3v2Version, UnsynchronizedTextFrame};
+use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, Id3v2Version, UnsynchronizedTextFrame};
 use lofty::mp4::{Atom, AtomData, AtomIdent, Mp4File};
 use lofty::mpeg::MpegFile;
 use lofty::ogg::{OggPictureStorage, OpusFile, VorbisComments};
 use lofty::prelude::{Accessor, ItemKey};
-use lofty::tag::{items::UNKNOWN_LANGUAGE, Tag, TagExt};
+use lofty::tag::{items::UNKNOWN_LANGUAGE, Tag, TagExt, TagType};
 use lofty::TextEncoding;
 
 use crate::types::{AudioFormat, ExtraLyricTag, TrackMetadata};
@@ -87,29 +87,22 @@ pub fn read_audio_tags(file_path: &Path) -> anyhow::Result<AudioTagReadResult> {
     let duration_sec = props.duration().as_secs_f64();
 
     let primary_tag = tagged.primary_tag().or_else(|| tagged.first_tag());
-    let metadata = if let Some(t) = primary_tag {
-        TrackMetadata {
-            title: t.title().map(|s| s.to_string()).unwrap_or_default(),
-            artist: t.artist().map(|s| s.to_string()).unwrap_or_default(),
-            album: t.album().map(|s| s.to_string()).unwrap_or_default(),
-            album_artist: t
-                .get_string(&ItemKey::AlbumArtist)
-                .map(str::to_string)
-                .unwrap_or_default(),
-            duration_sec,
-            track_number: t.track(),
-            year: t.year(),
-        }
-    } else {
-        TrackMetadata {
-            title: String::new(),
-            artist: String::new(),
-            album: String::new(),
-            album_artist: String::new(),
-            duration_sec,
-            track_number: None,
-            year: None,
-        }
+    // A new lyrics-only ID3v2 tag must not mask fields still stored in ID3v1.
+    let legacy = tagged.tag(TagType::Id3v1);
+    let tags = || primary_tag.into_iter().chain(legacy);
+    let text = |key| {
+        tags().filter_map(|tag| tag.get_string(&key))
+            .find(|value| !value.trim().is_empty())
+            .unwrap_or_default().to_owned()
+    };
+    let metadata = TrackMetadata {
+        title: text(ItemKey::TrackTitle),
+        artist: text(ItemKey::TrackArtist),
+        album: text(ItemKey::AlbumTitle),
+        album_artist: text(ItemKey::AlbumArtist),
+        duration_sec,
+        track_number: tags().find_map(Accessor::track),
+        year: tags().find_map(Accessor::year),
     };
 
     let mut embedded_lyrics_raw: Option<String> = None;
@@ -229,8 +222,11 @@ pub fn write_audio_lyrics_to_file(
         AudioFormat::Mp3 => {
             let audio = MpegFile::read_from(&mut File::open(target_path)?, options)?;
             let mut tag = audio.id3v2().cloned().unwrap_or_default();
-            let write_options =
-                WriteOptions::new().use_id3v23(tag.original_version() == Id3v2Version::V3);
+            let is_v23 = tag.original_version() == Id3v2Version::V3;
+            let write_options = WriteOptions::new().use_id3v23(is_v23);
+            if is_v23 {
+                normalize_empty_picture_encodings(&mut tag)?;
+            }
             edit_id3_lyrics(&mut tag, lyrics, remove_extra_lyric_tags);
             tag.save_to_path(target_path, write_options)?;
 
@@ -312,6 +308,28 @@ fn edit_vorbis_lyrics(tag: &mut VorbisComments, lyrics: &str, remove_extras: boo
     for value in secondary_values {
         tag.push("LYRICS".to_string(), value);
     }
+}
+
+fn normalize_empty_picture_encodings(tag: &mut Id3v2Tag) -> anyhow::Result<()> {
+    // Lofty 0.22 writes only one NUL for an absent APIC description. That is
+    // valid for Latin-1, but UTF-16 requires a BOM and a two-byte terminator.
+    let needs_fix = |frame: &Frame<'_>| {
+        matches!(frame, Frame::Picture(pic) if pic.encoding != TextEncoding::Latin1
+            && pic.picture.description().is_none())
+    };
+    if !(&*tag).into_iter().any(needs_fix) {
+        return Ok(());
+    }
+    let pictures: Vec<_> = tag.remove(&FrameId::Valid("APIC".into())).collect();
+    for mut frame in pictures {
+        if let Frame::Picture(pic) = &mut frame {
+            if pic.picture.description().is_none() {
+                pic.encoding = TextEncoding::Latin1;
+            }
+        }
+        anyhow::ensure!(tag.insert(frame).is_none(), "Conflicting ID3 picture frames.");
+    }
+    Ok(())
 }
 
 fn edit_id3_lyrics(tag: &mut Id3v2Tag, lyrics: &str, remove_extras: bool) {

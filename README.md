@@ -47,7 +47,7 @@ Unreachable hosts fail fast: after a DNS, TCP connect, TLS, or timeout failure t
 - `.wav` is never modified; lyrics are saved as a UTF-8 `.lrc` sidecar next to the file.
 - Save modes: embedded, sidecar, or both.
 - Word timestamps can be kept or dropped, and secondary `USLT` / freeform `LYRICS*` atoms can be stripped on write.
-- An optional `.bak` backup can be created before overwriting.
+- Embedded MP3 saves always create a `.bak` backup before replacing the original. Backups are optional for other formats and sidecars.
 
 Every save follows the same pipeline: authorize the path, check writability, unload the file from the player, copy to a temp file, write, re-read to verify, back up if enabled, rename atomically, restore `atime`/`mtime`, delete the draft, and update the stored layer record.
 

@@ -176,7 +176,7 @@ pub async fn run_save_pipeline(
             return fail(format!("Failed syncing verified temporary audio: {err}"));
         }
 
-        if should_backup {
+        if format == AudioFormat::Mp3 || should_backup {
             match create_non_clobbering_backup(&auth_path) {
                 Ok(b) => backup_path = Some(b),
                 Err(e) => {
