@@ -221,7 +221,7 @@ export function TimelineGrid({ track }: TimelineGridProps) {
     commitLines(updatedLines, updatedMatrix);
   };
 
-  const updateRowTime = (rowIdx: number, nextTimeMs: number | null): void => {
+  const updateRowTime = (rowIdx: number, nextTimeMs: number): void => {
     const updatedLines = lines.map((l, i) =>
       i === rowIdx ? { ...l, timeMs: nextTimeMs } : l,
     );

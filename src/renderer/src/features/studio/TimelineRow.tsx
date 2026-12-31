@@ -18,7 +18,7 @@ export interface TimelineRowProps {
   onToggleWordInspector: () => void;
   onSeek: () => void;
   onStampPlayhead: () => void;
-  onChangeTime: (nextTimeMs: number | null) => void;
+  onChangeTime: (nextTimeMs: number) => void;
   onChangeCell: (colIdx: number, nextText: string) => void;
   onInsertBelow: () => void;
   onDeleteRow: () => void;
@@ -80,7 +80,7 @@ export function TimelineRow(props: TimelineRowProps) {
   const handleTimeBlur = (rawVal: string): void => {
     const trimmed = rawVal.trim();
     if (!trimmed) {
-      onChangeTime(null);
+      if (timeMs !== null) onDeleteRow();
       return;
     }
     const parsed = parseLrcTimestamp(trimmed.startsWith('[') ? trimmed : `[${trimmed}]`);
@@ -123,6 +123,7 @@ export function TimelineRow(props: TimelineRowProps) {
             key={`${rowIndex}-${formattedTime}`}
             onBlur={(e) => handleTimeBlur(e.target.value)}
             placeholder="--:--.--"
+            title="Clearing a timestamp deletes the row and its layers"
             aria-label={`Timestamp line ${rowIndex + 1}`}
             className="w-24 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
           />

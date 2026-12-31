@@ -161,6 +161,10 @@ fn create_mp3_bytes(title: &str, artist: &str, uslt_frames: &[(&str, &str)]) -> 
     for (desc, txt) in uslt_frames {
         frames.extend_from_slice(&build_id3_uslt_frame(desc, txt));
     }
+    mp3_with_id3v23_frames(&frames)
+}
+
+fn mp3_with_id3v23_frames(frames: &[u8]) -> Vec<u8> {
     let sz = frames.len() as u32;
     let syncsafe = [
         ((sz >> 21) & 0x7f) as u8,
@@ -172,7 +176,7 @@ fn create_mp3_bytes(title: &str, artist: &str, uslt_frames: &[(&str, &str)]) -> 
     out.extend_from_slice(b"ID3");
     out.extend_from_slice(&[3, 0, 0]);
     out.extend_from_slice(&syncsafe);
-    out.extend_from_slice(&frames);
+    out.extend_from_slice(frames);
     let mut mp3_frame = vec![0u8; 417];
     mp3_frame[0..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
     for _ in 0..10 {
@@ -640,6 +644,60 @@ fn test_path_auth_and_media_protocol_ranges() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn mp3_preserves_id3v23_cover_with_empty_utf16_description() {
+    use lofty::file::TaggedFileExt;
+
+    let dir = make_temp_dir("le4-cover");
+    let path = dir.join("cover.mp3");
+    let image = b"\xff\xd8\xff\xe0\x00\x02\xff\xd9";
+    let mut payload = b"\x01image/jpeg\0\x03\xff\xfe\0\0".to_vec();
+    payload.extend_from_slice(image);
+    let mut frame = b"APIC".to_vec();
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&payload);
+    fs::write(&path, mp3_with_id3v23_frames(&frame)).unwrap();
+
+    for lyrics in ["[00:01.00]こんにちは", "[00:02.00]Updated"] {
+        write_audio_lyrics_to_file(&path, lyrics, true).unwrap();
+        assert!(verify_written_audio_lyrics(&path, lyrics, true).unwrap());
+        assert!(fs::read(&path).unwrap().starts_with(b"ID3\x03"));
+        let file = lofty::read_from_path(&path).unwrap();
+        let pictures = file.primary_tag().unwrap().pictures();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].data(), image);
+        assert_eq!(pictures[0].description(), None);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mp3_lyrics_tag_does_not_hide_id3v1_metadata() {
+    let dir = make_temp_dir("le4-id3v1");
+    let path = dir.join("legacy.mp3");
+    let mut bytes = mp3_with_id3v23_frames(&[]).split_off(10);
+    let mut footer = [0u8; 128];
+    footer[..8].copy_from_slice(b"TAGTitle");
+    footer[33..39].copy_from_slice(b"Artist");
+    footer[63..68].copy_from_slice(b"Album");
+    footer[93..97].copy_from_slice(b"1995");
+    footer[126] = 7;
+    bytes.extend_from_slice(&footer);
+    fs::write(&path, bytes).unwrap();
+
+    write_audio_lyrics_to_file(&path, "[00:01.00]Line", true).unwrap();
+    let result = read_audio_tags(&path).unwrap();
+    assert_eq!(result.embedded_lyrics_raw.as_deref(), Some("[00:01.00]Line"));
+    assert_eq!(result.metadata.title, "Title");
+    assert_eq!(result.metadata.artist, "Artist");
+    assert_eq!(result.metadata.album, "Album");
+    assert_eq!(result.metadata.year, Some(1995));
+    assert_eq!(result.metadata.track_number, Some(7));
+    assert!(fs::read(&path).unwrap().ends_with(&footer));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
     use lofty::config::{ParseOptions, WriteOptions};
@@ -732,6 +790,28 @@ async fn test_lofty_tags_save_pipeline_and_scanner_across_formats() {
     let settings = SettingsStore::new(&app_data).load();
     let allowed = vec![music.to_string_lossy().to_string()];
     let unload: UnloadForSaveFn = Arc::new(|_| Box::pin(async {}));
+
+    let original_mp3 = fs::read(&mp3_p).unwrap();
+    let mp3_save = run_save_pipeline(
+        SavePipelineInput {
+            track_id: "t-mp3".to_string(),
+            file_path: mp3_p.to_string_lossy().to_string(),
+            raw_lyrics: "[00:01.00]Backed up".to_string(),
+            mode: SaveMode::Embedded,
+            remove_extra_lyric_tags: true,
+            create_backup: false,
+            line_roles: None,
+            preserve_draft: false,
+        },
+        &allowed,
+        &settings,
+        &drafts,
+        &layers,
+        &unload,
+    )
+    .await;
+    assert!(mp3_save.ok);
+    assert_eq!(fs::read(mp3_save.backup_path.unwrap()).unwrap(), original_mp3);
 
     drafts
         .save_draft(DraftEntry {
